@@ -1140,7 +1140,8 @@ pub fn last_history_entry(state: &StateDir, stack: &str, env: &str) -> Result<Op
 
 /// Pass every entry of the environment's history to `f`, oldest first, reading one line at a
 /// time. Of a line that is not JSON (one cut off while it was appended), only the
-/// [`entries_after_a_cut`] count; a file that is not UTF-8 is an error, whichever line it is on.
+/// [`entries_of_damaged_line`] count; a file that is not UTF-8 is an error, whichever line it is
+/// on.
 fn for_each_history_entry(
     state: &StateDir,
     stack: &str,
@@ -1165,25 +1166,28 @@ fn for_each_history_entry(
         }
         match serde_json::from_str(&line) {
             Ok(e) => f(e),
-            Err(_) => entries_after_a_cut(&line).into_iter().for_each(&mut f),
+            Err(_) => entries_of_damaged_line(&line).into_iter().for_each(&mut f),
         }
     }
 }
 
-/// The complete entries at the end of a damaged line: Bastion 1.6.0 and older appended the next
-/// entry directly to one that was cut off.
-fn entries_after_a_cut(line: &str) -> Vec<Value> {
-    let entries = |(at, _)| {
-        let all = serde_json::Deserializer::from_str(&line[at..]).into_iter::<Value>();
-        let all: Vec<Value> = all.collect::<std::result::Result<_, _>>().ok()?;
-        // Not an object inside the entry that was cut off.
-        all.iter()
-            .all(|e| e["kind"] == "HistoryEntry")
-            .then_some(all)
-    };
-    line.match_indices('{')
-        .find_map(entries)
-        .unwrap_or_default()
+/// The complete entries of a damaged line: Bastion 1.6.0 and older appended the next entry
+/// directly to one that was cut off, or that lacked only its line break.
+fn entries_of_damaged_line(line: &str) -> Vec<Value> {
+    let (mut entries, mut at) = (Vec::new(), 0);
+    while let Some(brace) = line[at..].find('{') {
+        at += brace;
+        let mut values = serde_json::Deserializer::from_str(&line[at..]).into_iter::<Value>();
+        match values.next() {
+            // Not an object inside an entry that was cut off.
+            Some(Ok(e)) if e["kind"] == "HistoryEntry" => {
+                entries.push(e);
+                at += values.byte_offset();
+            }
+            _ => at += 1,
+        }
+    }
+    entries
 }
 
 /// The latest runs of one or more environments: what sorting [`without_finished_starts`] of all
@@ -2176,6 +2180,13 @@ mod tests {
             (&whole[..in_steps], &started, &["r1", "r3"]),
             (&whole, &started, &["r1", "r2", "r3"]),
             (&whole[..in_steps], "", &["r1"]),
+            // The next entry was cut off as well, once more followed by one or not.
+            (&whole, &started[..9], &["r1", "r2"]),
+            (
+                &whole,
+                &format!("{}{started}", &whole[..in_steps]),
+                &["r1", "r2", "r3"],
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let state = StateDir::new(dir.path());
@@ -2186,7 +2197,7 @@ mod tests {
             let history = read_history(&state, "s", "staging").unwrap();
             assert_eq!(history.iter().map(run_id_of).collect::<Vec<_>>(), kept);
             let gaps = promotion_gaps(&state, "s", "staging", &sources(&["a"], false), "sha256:x");
-            assert_eq!(gaps.unwrap().is_empty(), next.is_empty());
+            assert_eq!(gaps.unwrap().is_empty(), !kept.contains(&"r3"));
         }
     }
 

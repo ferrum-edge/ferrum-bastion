@@ -1229,7 +1229,13 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         let c = c.lock().unwrap();
         if let Some(h) = c.helm_history.get(rel) {
             if h == HELM_NO_RELEASE {
-                return CommandOutput::failed(1, h);
+                // Helm 3 prints the error once more with HELM_DEBUG, which the caller's
+                // environment can set.
+                let debug = match spec.env.get("HELM_DEBUG").map(String::as_str) {
+                    Some("false") => "",
+                    _ => "\nhelm.go:92: 2026-12-31 10:00:00 +0000 UTC [debug] release: not found",
+                };
+                return CommandOutput::failed(1, &format!("{h}{debug}"));
             }
             CommandOutput::ok(h)
         } else {
@@ -4974,6 +4980,9 @@ fn only_helms_own_answer_proves_that_nexus_was_never_deployed() {
         r#"[{"revision":1}]"#,
         r#"[{"revision":1,"status":"unknown"}]"#,
         r#"[{"revision":1,"status":"uninstalled"},{"revision":2,"status":"failed"}]"#,
+        // Helm left out a revision that it cannot decode.
+        r#"[{"revision":2,"status":"failed"}]"#,
+        r#"[{"revision":1,"status":"failed"},{"revision":3,"status":"failed"}]"#,
     ] {
         let fake = k8s_fake_on(&cluster);
         fake.ok(&["helm", "history", "ferrum-nexus"], history);
@@ -4990,6 +4999,74 @@ fn only_helms_own_answer_proves_that_nexus_was_never_deployed() {
     let (code, doc, upgraded) = deploy("Error: release: not found\n");
     assert_eq!(code, 0, "{doc:#}");
     assert!(upgraded);
+}
+
+/// Data planes verify the control plane with a CA-only copy of its CA. A run stopped between the
+/// writes of the two Secrets left the copy of an earlier chain, which the next one repairs.
+#[test]
+fn a_ca_secret_of_an_earlier_grpc_chain_is_repaired() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "    edge:\n",
+        "    edge:\n      mode: cp-dp\n      grpcTls: {mode: generated}\n",
+    );
+    edit_stack(
+        &f,
+        "  secrets:\n",
+        "  secrets:\n    edgeCpDpJwt: {generate: {}}\n    edgeDpAdminJwt: {generate: {}}\n",
+    );
+    f.lock();
+    let cluster = Shared::default();
+    let deploy = || {
+        let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+        assert_eq!(code, 0, "{doc:#}");
+    };
+    const SERVER: &str = "ferrum-cp-grpc-tls";
+    const CA: &str = "ferrum-cp-grpc-ca";
+    let get = |name: &str| cluster.lock().unwrap().secret_data[name].clone();
+    let set = |name: &str, data: Value| {
+        cluster
+            .lock()
+            .unwrap()
+            .secret_data
+            .insert(name.into(), data);
+    };
+    deploy();
+    let old = get(CA);
+    assert_eq!(old["ca.crt"], get(SERVER)["ca.crt"]);
+    // The server Secret is lost, and the run that writes a new one stops before the CA Secret.
+    {
+        let mut c = cluster.lock().unwrap();
+        c.objects.remove(&("secret".into(), SERVER.into()));
+        c.secret_data.remove(SERVER);
+    }
+    deploy();
+    set(CA, old.clone());
+    let server = get(SERVER);
+    assert_ne!(server["ca.crt"], old["ca.crt"]);
+    deploy();
+    assert_eq!(get(CA)["ca.crt"], server["ca.crt"]);
+    assert_eq!(get(SERVER), server, "the server certificate stays");
+
+    // A bundle that holds the CA is left as it is, and so is a Secret with nothing to compare.
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let pem = |d: &Value| b64.decode(d["ca.crt"].as_str().unwrap()).unwrap();
+    let bundle = json!({"ca.crt": b64.encode([pem(&old), pem(&server)].concat())});
+    set(CA, bundle.clone());
+    deploy();
+    assert_eq!(get(CA), bundle);
+    set(CA, old.clone());
+    set(SERVER, json!({"tls.crt": "", "tls.key": ""}));
+    deploy();
+    assert_eq!(get(CA), old);
+    // Nor is one without the labels of this stack environment ever written.
+    set(SERVER, server);
+    object(&cluster, "secret", CA, "{}");
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5303"), "{doc:#}");
+    assert_eq!(get(CA), old);
 }
 
 /// Only Helm's own "release: not found" says that a release is gone. Every other failure, and
@@ -5061,6 +5138,10 @@ fn kubernetes_drift_tells_a_failed_inspection_from_a_missing_release() {
         let fake = fake(resp);
         let (code, doc) = f.json(&fake, &["drift", "--env", "staging"]);
         assert_eq!(code, 0, "{doc:#}");
+        // Whatever the caller's environment says: Helm 3 prints more after its error with it.
+        let calls = fake.calls();
+        let reads = find(&calls, &["helm", "get", "values"]);
+        assert!(!reads.is_empty() && reads.iter().all(|c| c.env["HELM_DEBUG"] == "false"));
         for r in releases {
             let item = doc["items"]
                 .as_array()
@@ -26263,6 +26344,33 @@ fn round34_k8s_surviving_pvc_helm_precedence_failed_adopted_release_staged_file_
     // Revert to original ESO configuration -> MUST roll back staged Secret and succeed!
     edit_stack(&f3, &file_staging, &eso_staging);
     f3.lock();
+    // Not while Helm shows only a later, failed revision: the one it left out may have been
+    // deployed with the staged key.
+    let fk_gap = k8s_fake_on(&c3);
+    fk_gap.ok(
+        &["helm", "history", "ferrum-nexus"],
+        r#"[{"revision":2,"status":"failed"}]"#,
+    );
+    let (code, doc) = f3.json(&fk_gap, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string()
+            .contains("does not show whether Nexus was ever deployed"),
+        "{doc:#}"
+    );
+    assert!(
+        find(
+            &fk_gap.calls(),
+            &["kubectl", "delete", "secret", "ferrum-nexus-credentials"]
+        )
+        .is_empty()
+    );
+    assert!(
+        c3.lock()
+            .unwrap()
+            .secret_data
+            .contains_key("ferrum-nexus-credentials")
+    );
     let (code, doc) = f3.json(&k8s_fake_on(&c3), &["deploy", "--env", "staging"]);
     assert_eq!(
         code, 0,
@@ -27405,6 +27513,21 @@ fn round36_eso_persists_fp_pre_helm_recovers_invalid_first_key_and_honors_rollou
         .is_empty(),
         "helm upgrade ferrum-nexus must not run when ESO synced an invalid key"
     );
+    // Destroy depends on the Helm history here, and says so when that tells nothing.
+    let fk_unknown = k8s_fake_on(&c1);
+    fk_unknown.ok(&["helm", "history", "ferrum-nexus"], "[]");
+    let (code, doc) = f1.json(
+        &fk_unknown,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("does not show whether Nexus was ever deployed"),
+        "{doc:#}"
+    );
+    assert!(!text.contains("BST-6112"), "{doc:#}");
+    assert!(find(&fk_unknown.calls(), &["helm", "uninstall"]).is_empty());
     // Destroy of that pre-Helm invalid-key attempt must succeed cleanly (not fail BST-6112).
     let (code, doc) = f1.json(
         &k8s_fake_on(&c1),

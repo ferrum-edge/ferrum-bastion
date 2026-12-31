@@ -10,15 +10,24 @@ All notable changes to this project are documented here. The format follows
 
 - A run recorded after a history entry that was cut off (the earlier run was killed, or the disk was full, while it
   wrote) was lost together with that entry. If it was a deployment that never finished, the promotion check passed
-  without it. The new entry now starts on its own line, and an entry that an earlier version appended to a cut-off one
-  is read again. `history` can therefore show runs that were missing, and a promotion can be refused because of them
-  until its source environment is deployed and verified again.
-- Two things are allowed only while Nexus was never deployed: changing the reference to its external key, and going back
-  to External Secrets after a move away from them stopped halfway. Bastion took it as never deployed when `helm history`
-  failed with any "not found", such as a missing credential plugin of the kubeconfig, and when it succeeded without
-  telling (no revisions, which Helm also prints when it cannot decode them, or a status such as `unknown`). Only Helm's
-  own `release: not found`, or a history of nothing but failed and pending attempts, counts now; anything else stops
-  with BST-6113.
+  without it. The new entry now starts on its own line, and the complete entries on a line that an earlier version
+  damaged this way are read again. `history` can therefore show runs that were missing, and a promotion can be refused
+  because of them until its source environment is deployed and verified again.
+- Three steps need a Helm history that shows no deployed Nexus: correcting the `externalSecret` mapping of
+  `nexusSecretKey` after a first attempt that never got as far as Nexus, returning to that mapping after a move to
+  another source was interrupted before Nexus was installed, and `destroy` of a first attempt whose synced key is not
+  usable. Bastion went on when `helm history` failed with any "not found", such as a missing credential plugin of the
+  kubeconfig, and when it succeeded without telling: no revisions, a status such as `unknown`, or only later ones (Helm
+  leaves out revisions that it cannot decode). Now it goes on only with Helm's own `release: not found`, or with a
+  history that starts at revision 1, has no gap and holds nothing but failed and pending attempts; anything else stops
+  with BST-6113, in `destroy` too. That Helm keeps no history does not prove that Nexus never existed, so the other
+  checks of these steps still apply. Moving the same key between sources that Bastion can verify does not depend on
+  this.
+- When the generated `ferrum-cp-grpc-tls` Secret was lost, a deployment that stopped between writing it again and
+  updating `ferrum-cp-grpc-ca` left data planes with the CA of the earlier chain, and later deployments kept it. A
+  deployment now replaces a `ferrum-cp-grpc-ca` of its own that does not hold the CA of `ferrum-cp-grpc-tls`. One that
+  holds it, alone or in a bundle, is kept, and a Secret that Bastion does not own is still refused. Restart data planes
+  that do not connect afterwards.
 - `pipelines/scripts/bastion-plan.sh` without `BASTION_STATE_DIR`, and `cloud-native/gcp/deploy.sh` without `--secret`,
   stopped with "unbound variable" in the Bash 3.2 of macOS.
 - When a generated TLS certificate of the Compose store had lost its key, a run that was cut off while it replaced the

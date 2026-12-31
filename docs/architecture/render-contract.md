@@ -279,8 +279,9 @@ schema defaults.
 Clarification (CLI): the upstream chart mounts the whole `tls.dpGrpc` Secret into data-plane pods,
 so mounting `ferrum-cp-grpc-tls` there would also hand every data plane the control plane's
 private key. With generated gRPC TLS the CLI therefore creates a second Secret
-`ferrum-cp-grpc-ca` (key `ca.crt` only, copied from `ferrum-cp-grpc-tls`) and points `ferrum-dp`
-at it; `ferrum-cp` mounts `ferrum-cp-grpc-tls` as listed above.
+`ferrum-cp-grpc-ca` (key `ca.crt` only, copied from `ferrum-cp-grpc-tls`, again when a deployment
+finds that it does not hold that CA) and points `ferrum-dp` at it; `ferrum-cp` mounts
+`ferrum-cp-grpc-tls` as listed above.
 
 The CLI cannot copy the CA for the other modes, so `ferrum-dp` mounts a Secret the operator names in
 `products.edge.grpcTls.caKubernetesSecret` (key `ca.crt`, no private key):
