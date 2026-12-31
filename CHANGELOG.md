@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The agent guide says how to handle CodeRabbit findings before a pull request is ready, and the
+  dispatch skills and worker briefs point to it.
+
 ## [1.6.0] - 2026-12-30
 
 New stacks start on suite `2026.12.3`, the 1.6.0 releases of the Ferrum products.
