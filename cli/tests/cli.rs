@@ -243,10 +243,10 @@ fn lock_check_and_staleness() {
     assert_eq!(doc["kind"], "RenderResult");
 }
 
-/// A lock with merge conflict markers pins nothing: no command takes one of its sides, and none
-/// replaces the file, which holds both.
+/// A lock with merge conflict markers pins nothing: no command that needs it takes one of its
+/// sides, and none replaces the file, which holds both.
 #[test]
-fn a_lock_that_cannot_be_read_stops_every_command_and_is_kept() {
+fn a_lock_that_cannot_be_read_stops_lock_render_plan_and_deploy_and_is_kept() {
     let f = Fixture::new("local-compose");
     assert_eq!(json(&f, &["lock"]).0, 0);
     let path = f.dir.join("ferrum-stack.lock");

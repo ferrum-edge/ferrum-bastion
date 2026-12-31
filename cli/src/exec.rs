@@ -10990,7 +10990,7 @@ mod tests {
         }
         assert_eq!(parse_ansible_nexus_key_state("PLAY RECAP ***\n"), None);
 
-        // The same holds for what `remove.yml` reports before it deletes the key files.
+        // What `remove.yml` reports before it deletes the key files: keys that differ are refused.
         let removed = |host: &str, hex: &str| {
             format!("\"BASTION_NEXUS_KEY_FINGERPRINT host={host} sha256={hex} driver=postgres\"\n")
         };
@@ -11006,5 +11006,14 @@ mod tests {
         );
         assert_eq!(both(&a, &b).unwrap_err().code, "BST-6113");
         assert_eq!(parse_ansible_nexus_key_fingerprints("").unwrap(), None);
+        // Unlike above, a host without a readable fingerprint only adds nothing: the role reports
+        // a host only when it found one.
+        for unreadable in ["", &a[1..]] {
+            assert_eq!(
+                both(&a, unreadable).unwrap(),
+                Some((format!("sha256:{a}"), vec!["postgres".to_string()]))
+            );
+            assert_eq!(both(unreadable, unreadable).unwrap(), None);
+        }
     }
 }

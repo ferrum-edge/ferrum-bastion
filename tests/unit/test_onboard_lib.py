@@ -116,11 +116,12 @@ class EnvFileTest(unittest.TestCase):
                          ["FERRUM_MODE=file", "FERRUM_TRUSTED_PROXIES=192.0.2.0/24,2001:db8::/32"])
 
     def test_a_value_that_an_env_file_would_change_is_refused_unnamed(self) -> None:
-        for value in ("'a b'", "a$HOME", "'a`id`'", "a\\b", "a#b", "\"it's\"", ""):
+        for value in ("'zq9 b'", "zq9$HOME", "'zq9`id`'", "zq9\\b", "zq9#b", "\"zq9's\"", ""):
             with self.subTest(value=value):
                 with self.assertRaises(ol.Refused) as refused:
                     self.env_file(f"FERRUM_MODE=file\nFERRUM_REAL_IP_HEADER={value}\n")
                 self.assertIn("FERRUM_REAL_IP_HEADER", str(refused.exception))
+                self.assertNotIn("zq9", str(refused.exception))
                 self.assertFalse(self.written)
 
     def test_only_file_mode_is_evaluated(self) -> None:

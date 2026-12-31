@@ -2223,7 +2223,7 @@ mod tests {
         // `prod/nexus` + no property and `prod` + `nexus/` are joined to the same string: which
         // key it was is not known, so the mapping counts as changed.
         let slashed = eso("vault", "prod/nexus", None);
-        let ambiguous = legacy(&slashed.legacy_joined());
+        let ambiguous = legacy("ClusterSecretStore/vault/prod/nexus/");
         assert!(!ambiguous.matches(&slashed));
         assert!(!ambiguous.matches(&eso("vault", "prod", Some("nexus/"))));
         // The cluster's own structured record settles it, unless that names another key.

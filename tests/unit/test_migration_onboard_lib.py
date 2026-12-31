@@ -105,6 +105,7 @@ class RoutesTest(unittest.TestCase):
             proxy("nothing", None, []),
             {**proxy("stream", None, []), "listen_port": 5432},
             proxy("any-host", "/", ["*"], "refused"),
+            proxy("placeholder", "/admin", ["a.example.com"], "refused"),
         ])
         self.assertEqual({i: (r["kind"], r["probe_path"], r["host"], bool(r["skip"])) for i, r in got.items()}, {
             "prefix": ("prefix", "/api/", "a.example.com", False),
@@ -113,9 +114,11 @@ class RoutesTest(unittest.TestCase):
             "nothing": ("none", "", "", True),
             "stream": ("stream", "", "", True),
             "any-host": ("prefix", "/", "", True),
+            "placeholder": ("prefix", "/admin/", "a.example.com", False),
         })
         # A placeholder for a refused route must answer exactly 503; it never counts as migrated.
-        self.assertEqual({i: r["expect"] for i, r in got.items() if r["expect"] != "non-5xx"}, {"any-host": "503"})
+        self.assertEqual({i: r["expect"] for i, r in got.items() if r["expect"] != "non-5xx"},
+                         {"any-host": "503", "placeholder": "503"})
 
     def test_a_route_cannot_add_a_field_or_a_line_to_the_list(self) -> None:
         for bad in ("a\nb", "a\tb", "a" + ol.SEP + "b"):

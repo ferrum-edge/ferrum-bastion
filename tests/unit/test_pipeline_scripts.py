@@ -18,10 +18,10 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "pipelines" / "scripts"
 
-# Records its arguments and working directory; `plan` prints $STUB/plan.json. FAIL names the command that
+# Records its arguments, separated by |, and its working directory; `plan` prints $STUB/plan.json. FAIL names the command that
 # exits with status 5.
 BASTION = """#!/bin/sh
-printf '%s\\n' "$*" >> "$STUB/calls"
+(IFS='|'; printf '%s\\n' "$*") >> "$STUB/calls"
 pwd >> "$STUB/dirs"
 for arg in "$@"; do
   if [ "$arg" = "${FAIL:-}" ]; then echo "stub: $arg failed" >&2; exit 5; fi
@@ -36,8 +36,8 @@ if [ "${FAIL:-}" = "${0##*/}" ]; then exit 1; fi
 """
 
 
-def plan(action: str = "helm upgrade") -> dict:
-    return {"kind": "Plan", "environment": "staging", "steps": [
+def plan(action: str = "deploy", digest: str = "sha256:aa") -> dict:
+    return {"kind": "Plan", "environment": "staging", "lockDigest": "sha256:11", "renderDigest": digest, "steps": [
         {"id": "eu/edge", "target": "eu", "action": action, "ownership": "managed", "destructive": False}]}
 
 
@@ -84,10 +84,10 @@ class DeployTest(ScriptTest):
         done = self.deploy()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.calls(), [
-            "lock --check",
-            "plan --env staging -o json",
-            "deploy --env staging --confirm staging --non-interactive",
-            "verify --env staging --non-interactive",
+            "lock|--check",
+            "plan|--env|staging|-o|json",
+            "deploy|--env|staging|--confirm|staging|--non-interactive",
+            "verify|--env|staging|--non-interactive",
         ])
         # `approved.json` was relative to the caller; the CLI runs in the directory of the stack.
         dirs = (self.dir / "dirs").read_text(encoding="utf-8").splitlines()
@@ -96,17 +96,25 @@ class DeployTest(ScriptTest):
     def test_every_command_uses_the_shared_state_directory(self) -> None:
         done = self.deploy(BASTION_STATE_DIR=str(self.dir / "shared state"))
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(len(self.calls()), 4)
-        for call in self.calls():
-            self.assertTrue(call.startswith(f"--state-dir {self.dir}/shared state "), call)
+        state = f"--state-dir|{self.dir}/shared state"
+        self.assertEqual(self.calls(), [
+            f"{state}|lock|--check",
+            f"{state}|plan|--env|staging|-o|json",
+            f"{state}|deploy|--env|staging|--confirm|staging|--non-interactive",
+            f"{state}|verify|--env|staging|--non-interactive",
+        ])
 
     def test_a_plan_that_changed_since_the_approval_is_not_deployed(self) -> None:
-        (self.dir / "plan.json").write_text(json.dumps(plan("helm uninstall")), encoding="utf-8")
-        done = self.deploy()
-        self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertIn("The plan changed since it was approved", done.stderr)
-        self.assertIn("helm uninstall", done.stderr)
-        self.assertEqual([c.split()[0] for c in self.calls()], ["lock", "plan"])
+        # The steps can be the same while a rendered file or the resources document is not.
+        for changed, shown in ((plan("infra-destroy"), "infra-destroy"), (plan(digest="sha256:bb"), "sha256:bb")):
+            with self.subTest(shown=shown):
+                (self.dir / "calls").unlink(missing_ok=True)
+                (self.dir / "plan.json").write_text(json.dumps(changed), encoding="utf-8")
+                done = self.deploy()
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("The plan changed since it was approved", done.stderr)
+                self.assertIn(shown, done.stderr)
+                self.assertEqual([c.split("|")[0] for c in self.calls()], ["lock", "plan"])
 
     def test_two_plans_that_hold_nothing_are_not_an_approval(self) -> None:
         # Two empty files are equal, and two that are not JSON must not become so.
@@ -124,7 +132,7 @@ class DeployTest(ScriptTest):
                 (self.dir / "calls").unlink(missing_ok=True)
                 done = self.deploy(FAIL=command)
                 self.assertEqual(done.returncode, 5, done.stderr)
-                self.assertEqual([c.split()[0] for c in self.calls()], reached)
+                self.assertEqual([c.split("|")[0] for c in self.calls()], reached)
 
     def test_a_deployment_that_fails_verification_is_not_a_success(self) -> None:
         self.assertEqual(self.deploy(FAIL="verify").returncode, 5)
@@ -144,7 +152,6 @@ class PlanTest(ScriptTest):
         (self.dir / "plan.json").write_text(json.dumps(plan()), encoding="utf-8")
 
     def plan(self, **env: str) -> subprocess.CompletedProcess[str]:
-        # With a state directory: without one, this script needs a newer Bash than the 3.2 of macOS.
         settings = {"BASTION_ENV": "staging", "BASTION_STATE_DIR": str(self.dir / "state"), **env}
         return self.run_script("bastion-plan.sh", "out.json", **settings)
 
@@ -154,18 +161,18 @@ class PlanTest(ScriptTest):
         done = self.plan(GITHUB_STEP_SUMMARY=str(summary))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.calls(), [
-            "validate", "lock --check", f"--state-dir {self.dir}/state plan --env staging -o json"])
+            "validate", "lock|--check", f"--state-dir|{self.dir}/state|plan|--env|staging|-o|json"])
         self.assertEqual(json.loads((self.dir / "out.json").read_text(encoding="utf-8")), plan())
         text = summary.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("earlier\n"))
-        self.assertIn("| eu/edge | eu | helm upgrade | managed | false |", text)
+        self.assertIn("| eu/edge | eu | deploy | managed | false |", text)
 
     def test_nothing_is_planned_for_an_invalid_stack_or_a_stale_lock(self) -> None:
         for command in ("validate", "lock"):
             with self.subTest(command=command):
                 self.assertEqual(self.plan(FAIL=command).returncode, 5)
                 self.assertFalse((self.dir / "out.json").exists())
-        self.assertFalse([c for c in self.calls() if " plan " in c])
+        self.assertFalse([c for c in self.calls() if "|plan|" in c])
 
 
 class ClusterLoginTest(ScriptTest):

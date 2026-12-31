@@ -135,7 +135,7 @@ class AzureSecretsTest(unittest.TestCase):
         self.assertFalse([headers for _, headers in self.requests if "Authorization" in headers])
 
     def test_a_value_that_edge_cannot_read_fails_at_once_and_is_not_written(self) -> None:
-        limit = fetcher.MAX_SECRET_BYTES
+        limit = 65536  # what Edge reads of a _FILE source at most
         for value in ("nul\0byte", "x" * (limit + 1), "\u00e9" * (limit // 2 + 1)):
             with self.subTest(size=len(value)):
                 self.answers = {f"{VAULT}/jwt": [{"value": value}]}

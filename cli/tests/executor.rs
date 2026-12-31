@@ -6946,6 +6946,27 @@ fn a_sensitive_infrastructure_output_is_recorded_without_its_value() {
             "{file}"
         );
     }
+    // Nor does a failure show what the command had printed until then.
+    fake.on(
+        &["tofu", "output", "-json"],
+        FakeResponse::Output(CommandOutput {
+            stdout: r#"{"db_password": {"sensitive": true, "value": "never-recorded-1"#.into(),
+            ..CommandOutput::failed(1, "Error: state lock lost")
+        }),
+    );
+    let (_, stdout, stderr) = f.run(
+        &fake,
+        &["-o", "json", "provision", "--env", "staging", "--yes"],
+    );
+    let shown = stdout + &stderr;
+    assert!(shown.contains("state lock lost"), "{shown}");
+    assert!(!shown.contains("never-recorded"), "{shown}");
+    let reads: Vec<_> = fake
+        .calls()
+        .into_iter()
+        .filter(|c| c.args.iter().any(|a| a == "output"))
+        .collect();
+    assert!(!reads.is_empty() && reads.iter().all(|c| c.sensitive_stdout));
 }
 
 #[test]

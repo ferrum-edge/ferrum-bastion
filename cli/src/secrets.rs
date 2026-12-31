@@ -754,10 +754,10 @@ mod tests {
     fn a_value_that_is_empty_or_spans_lines_is_refused_without_showing_it() {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeRunner::new();
-        let resolve = |text: &str| {
+        let resolve = |name: &str, text: &str| {
             std::fs::write(dir.path().join("value.txt"), text).unwrap();
             Resolver::new(&fake, Redactor::new(), dir.path(), &dir.path().join("s"))
-                .resolve("edgeAdminJwt", &SecretRef::File("value.txt".into()))
+                .resolve(name, &SecretRef::File("value.txt".into()))
         };
         for (text, code) in [
             ("", "BST-6107"),
@@ -765,14 +765,15 @@ mod tests {
             // The second line would become a setting of its own in an env file.
             ("first-secret-line\nFERRUM_MODE=database\n", "BST-6108"),
         ] {
-            let e = resolve(text).unwrap_err();
+            let e = resolve("edgeAdminJwt", text).unwrap_err();
             assert_eq!(e.code, code, "{text:?}");
             assert!(e.message.contains("edgeAdminJwt"), "{}", e.message);
             assert!(!e.message.contains("first-secret"), "{}", e.message);
         }
-        // Only a private key has more than one line.
+        // The key of a certificate has more than one line.
         let pem = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"; // gitleaks:allow (test stand-in, not a key)
-        assert_eq!(resolve(&format!("{pem}\n")).unwrap().expose(), pem);
+        let key = resolve("products.edge.frontendTls.keyFile", &format!("{pem}\n"));
+        assert_eq!(key.unwrap().expose(), pem);
     }
 
     #[test]
