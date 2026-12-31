@@ -69,7 +69,8 @@ exercised](#what-has-been-exercised)).
 Each `ferrum-bastion` build embeds the catalog. A build that adds a suite keeps every older suite,
 and a stack that has not moved keeps the products and images it had. Its lock can still become stale:
 the version number is not compared, but the lock also covers what all suites share: the charts that
-Bastion maintains, the minimum versions of the tools, and the provider catalog. See
+Bastion maintains, the minimum versions of the tools, and the provider catalog. It covers the catalog
+entry of your suite too, its support status included. See
 [the lockfile](../support-policy.md#the-lockfile).
 
 ```bash
@@ -570,10 +571,22 @@ have migrated its database. `ferrum-bastion history --env <environment>` shows t
 
    Only if that is the run that was killed, add `--force-unlock` to the next `deploy` (`--resume <run-id>` of
    that run does not need it). If it is another run, someone else is deploying: wait for it, and start again at step 1.
-4. **Forward**: go on at step 3 of section 5. Deploy again first, also if Nexus was not reached: step 4 takes the
-   Nexus version that `deploy` installed, and the old one applies no migration. If `deploy` then fails at Nexus and
-   the log names pending migrations, do steps 4 and 5. **Back**: follow [Going back](#going-back); the new Edge may
-   have run, so restore the backup.
+4. Go forward or back.
+
+   **Forward**, in this order:
+
+   - If the Nexus migrate command of section 5, step 4 was already started, do not deploy while it runs: on a VM that
+     would remove its container. Wait until the Job `ferrum-nexus-migrate`, the unit `ferrum-nexus-migrate.service` or
+     the container of `dc run` has ended. Then go on at step 4 of section 5.
+   - On VMs, restart Edge on every host that the cut-off run had reached:
+     `sudo systemctl daemon-reload && sudo systemctl restart ferrum-edge.service`. The run can end after it installed
+     the new Edge and before it restarted the service. A later `deploy` then finds nothing to change, and the old Edge
+     keeps running.
+   - Go on at step 3 of section 5, also if Nexus was not reached: deploy again. Do not migrate before that. On
+     Kubernetes and VMs the migrate command uses the Nexus version that is installed there, and the old one applies no
+     migration. If `deploy` then fails at Nexus and the log names pending migrations, do steps 4 and 5 of section 5.
+
+   **Back**: follow [Going back](#going-back); the new Edge may have run, so restore the backup.
 
 ## Going back
 
