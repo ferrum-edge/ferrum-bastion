@@ -12,6 +12,11 @@ All notable changes to this project are documented here. The format follows
   unit that fetches the Key Vault secrets of an Azure fleet, and for further failure cases of the CLI, the installer,
   the migration helpers and the GitForgeOps bootstrap.
 
+### Changed
+
+- The agent guide says how to handle CodeRabbit findings before a pull request is ready, and the
+  dispatch skills and worker briefs point to it.
+
 ### Fixed
 
 - A run recorded after a history entry that was cut off (the earlier run was killed, or the disk was full, while it
