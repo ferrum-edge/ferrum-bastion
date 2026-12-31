@@ -2323,4 +2323,147 @@ mod tests {
             Some(("r2".into(), "destroy".into()))
         );
     }
+
+    #[test]
+    fn a_legacy_eso_reference_matches_only_when_its_fields_are_certain() {
+        let eso = |store: &str, key: &str, property: Option<&str>| EsoKeyRef {
+            store_kind: "ClusterSecretStore".into(),
+            store_name: store.into(),
+            remote_key: key.into(),
+            property: property.map(str::to_string),
+        };
+        let legacy = |s: &str| {
+            let stored: StoredEsoKeyRef = serde_json::from_value(json!(s)).unwrap();
+            assert_eq!(stored, StoredEsoKeyRef::Legacy(s.to_string()));
+            stored
+        };
+        let plain = eso("vault", "nexus", Some("key"));
+        assert!(legacy("ClusterSecretStore/vault/nexus/key").matches(&plain));
+        assert!(!legacy("ClusterSecretStore/vault/nexus/other").matches(&plain));
+        assert!(legacy("ClusterSecretStore/vault/nexus/").matches(&eso("vault", "nexus", None)));
+        // `prod/nexus` + no property and `prod` + `nexus/` are joined to the same string: which
+        // key it was is not known, so the mapping counts as changed.
+        let slashed = eso("vault", "prod/nexus", None);
+        let ambiguous = legacy("ClusterSecretStore/vault/prod/nexus/");
+        assert!(!ambiguous.matches(&slashed));
+        assert!(!ambiguous.matches(&eso("vault", "prod", Some("nexus/"))));
+        // The cluster's own structured record settles it, unless that names another key.
+        assert!(ambiguous.consistent_with_cluster_ref(&slashed));
+        assert!(!ambiguous.consistent_with_cluster_ref(&eso("vault", "prod/other", None)));
+        // A structured record is compared field by field, with slashes too.
+        let stored: StoredEsoKeyRef =
+            serde_json::from_value(serde_json::to_value(&slashed).unwrap()).unwrap();
+        assert!(stored.matches(&slashed) && stored.consistent_with_cluster_ref(&slashed));
+        assert!(!stored.matches(&eso("vault", "prod", Some("nexus/"))));
+    }
+
+    #[test]
+    fn a_later_deployment_forgets_nothing_that_an_earlier_one_installed() {
+        let release = |name: &str| RecordedRelease {
+            name: name.into(),
+            product: name.trim_start_matches("ferrum-").into(),
+        };
+        let earlier = KubernetesRecord {
+            helm_releases: vec![release("ferrum-edge"), release("ferrum-nexus")],
+            secrets: vec!["ferrum-nexus-credentials".into()],
+            secret_keys: BTreeMap::from([(
+                "ferrum-nexus-credentials".into(),
+                vec!["secret-key".into()],
+            )]),
+            secret_fingerprints: BTreeMap::from([
+                ("nexusSecretKey".into(), "sha256:old".into()),
+                ("postgresPassword".into(), "sha256:pg".into()),
+            ]),
+            namespace_created: true,
+            postgres_pvc_uid: Some("pvc-1".into()),
+            nexus_storages: BTreeSet::from(["managed-postgres".to_string()]),
+            ..Default::default()
+        };
+        let mut now = KubernetesRecord {
+            helm_releases: vec![release("ferrum-edge")],
+            secret_keys: BTreeMap::from([(
+                "ferrum-nexus-credentials".into(),
+                vec!["admin-jwt".into()],
+            )]),
+            secret_fingerprints: BTreeMap::from([("nexusSecretKey".into(), "sha256:new".into())]),
+            nexus_storage: Some("sqlite".into()),
+            ..Default::default()
+        };
+        now.keep(&earlier);
+        assert_eq!(
+            now.helm_releases,
+            [release("ferrum-edge"), release("ferrum-nexus")]
+        );
+        assert_eq!(now.secrets, ["ferrum-nexus-credentials"]);
+        assert_eq!(
+            now.secret_keys["ferrum-nexus-credentials"],
+            ["admin-jwt", "secret-key"]
+        );
+        // What this deployment recorded itself wins over the earlier value.
+        assert_eq!(now.secret_fingerprints["nexusSecretKey"], "sha256:new");
+        assert_eq!(now.secret_fingerprints["postgresPassword"], "sha256:pg");
+        assert!(now.namespace_created);
+        assert_eq!(now.postgres_pvc_uid.as_deref(), Some("pvc-1"));
+        // Both databases may hold data; the scalar names the one that is protected most.
+        assert_eq!(
+            now.all_nexus_storages(),
+            BTreeSet::from(["managed-postgres".to_string(), "sqlite".to_string()])
+        );
+        assert_eq!(now.nexus_storage.as_deref(), Some("managed-postgres"));
+        let once = now.clone();
+        now.keep(&earlier);
+        assert_eq!(now, once, "keeping it twice changes nothing");
+    }
+
+    #[test]
+    fn unknown_nexus_storage_of_an_earlier_build_stays_unknown() {
+        let earlier = |pending: bool| KubernetesRecord {
+            secrets: vec!["ferrum-nexus-credentials".into()],
+            nexus_storage_pending: pending,
+            ..Default::default()
+        };
+        let kept = |pending: bool, storage: Option<&str>| {
+            let mut now = KubernetesRecord {
+                nexus_storage: storage.map(str::to_string),
+                ..Default::default()
+            };
+            now.keep(&earlier(pending));
+            now
+        };
+        // A record from before the storage was tracked: SQLite now says nothing about then.
+        let now = kept(false, Some("sqlite"));
+        assert_eq!(now.nexus_storage.as_deref(), Some("unknown-legacy"));
+        assert!(now.nexus_storages.contains("sqlite"));
+        // An attempt that never reached Nexus: there was no storage.
+        let now = kept(true, Some("sqlite"));
+        assert_eq!(now.nexus_storage.as_deref(), Some("sqlite"));
+        assert!(!now.nexus_storage_pending);
+        let now = kept(true, None);
+        assert_eq!(now.nexus_storage, None);
+        assert!(now.nexus_storage_pending, "still nothing is known");
+    }
+
+    #[test]
+    fn a_legacy_vm_record_verifies_hosts_only_when_its_deployment_was_completed() {
+        let run = RunRecord::new("r1", "deploy", "shop", "staging", "sha256:x");
+        let mut done = DeploymentRecord::new(&run, "eu", json!({}));
+        done.vm_hosts = vec!["gw-1".into(), "gw-2".into()];
+        // gw-2 did not report an identity, gw-9 is no host of the target any more.
+        done.vm_host_ids = [("gw-1", "id-1"), ("gw-2", ""), ("gw-9", "id-9")]
+            .map(|(h, id)| (h.to_string(), id.to_string()))
+            .into();
+        let verified = BTreeMap::from([("gw-1".to_string(), "id-1".to_string())]);
+        assert_eq!(done.resolved_vm_verified_host_ids(), verified);
+        for unfinished in [
+            |r: &mut DeploymentRecord| r.pending_run = Some("r2".into()),
+            |r: &mut DeploymentRecord| r.infra_only = true,
+            |r: &mut DeploymentRecord| r.app_never_deployed = true,
+            // Tracked, and nothing was verified: never filled from the identities.
+            |r: &mut DeploymentRecord| r.vm_verified_host_ids = Some(BTreeMap::new()),
+        ] {
+            let mut rec = done.clone();
+            unfinished(&mut rec);
+            assert!(rec.resolved_vm_verified_host_ids().is_empty(), "{rec:?}");
+        }
+    }
 }

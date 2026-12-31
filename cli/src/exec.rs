@@ -10980,4 +10980,83 @@ mod tests {
         assert!(vm_host_id_mismatch(&recorded, &swapped, &[]).is_some());
         assert!(vm_host_id_mismatch(&recorded, &swapped, &["gw-1".to_string()]).is_none());
     }
+
+    /// Two hosts with different keys cannot both read one Nexus database, whatever each host
+    /// says about itself and in whatever order they answer.
+    #[test]
+    fn nexus_key_reports_of_several_hosts_fail_closed_when_they_disagree() {
+        let (a, b) = ("a".repeat(64), "B".repeat(64));
+        let line = |host: &str, rest: &str| {
+            format!("ok: [{host}] => {{\"msg\": \"BASTION_NEXUS_KEY_STATE host={host} {rest}\"}}\n")
+        };
+        let present = |host: &str, hex: &str| {
+            line(host, &format!("state=present sha256={hex} driver=sqlite"))
+        };
+        let state = |lines: [String; 2]| {
+            let reversed = format!("{}{}", lines[1], lines[0]);
+            let got = parse_ansible_nexus_key_state(&lines.concat());
+            assert_eq!(got, parse_ansible_nexus_key_state(&reversed), "{reversed}");
+            got
+        };
+        let agreed = |hex: &str, hosts: usize| {
+            Some(AnsibleNexusKeyState::Present {
+                fingerprint: format!("sha256:{hex}"),
+                drivers: vec![Some("sqlite".into()); hosts],
+            })
+        };
+        // The same key in either case of its hex digits; a fresh host does not hide it.
+        let lower = b.to_ascii_lowercase();
+        assert_eq!(
+            state([present("n1", &b), present("n2", &lower)]),
+            agreed(&lower, 2)
+        );
+        assert_eq!(
+            state([present("n1", &a), line("n2", "state=fresh")]),
+            agreed(&a, 1)
+        );
+        for (other, expected) in [
+            (present("n2", &b), AnsibleNexusKeyState::Conflict),
+            // A key whose fingerprint cannot be read is not the key of the other host.
+            (present("n2", &a[1..]), AnsibleNexusKeyState::Conflict),
+            (line("n2", "state=present"), AnsibleNexusKeyState::Conflict),
+            (line("n2", "state=conflict"), AnsibleNexusKeyState::Conflict),
+            (
+                line("n2", "state=unverified_data"),
+                AnsibleNexusKeyState::UnverifiedData,
+            ),
+        ] {
+            assert_eq!(
+                state([present("n1", &a), other.clone()]),
+                Some(expected),
+                "{other}"
+            );
+        }
+        assert_eq!(parse_ansible_nexus_key_state("PLAY RECAP ***\n"), None);
+
+        // What `remove.yml` reports before it deletes the key files: keys that differ are refused.
+        let removed = |host: &str, hex: &str| {
+            format!("\"BASTION_NEXUS_KEY_FINGERPRINT host={host} sha256={hex} driver=postgres\"\n")
+        };
+        let both = |x: &str, y: &str| {
+            parse_ansible_nexus_key_fingerprints(&(removed("n1", x) + &removed("n2", y)))
+        };
+        assert_eq!(
+            both(&a, &a).unwrap(),
+            Some((
+                format!("sha256:{a}"),
+                vec!["postgres".to_string(), "postgres".to_string()]
+            ))
+        );
+        assert_eq!(both(&a, &b).unwrap_err().code, "BST-6113");
+        assert_eq!(parse_ansible_nexus_key_fingerprints("").unwrap(), None);
+        // Unlike above, a host without a readable fingerprint only adds nothing: the role reports
+        // a host only when it found one.
+        for unreadable in ["", &a[1..]] {
+            assert_eq!(
+                both(&a, unreadable).unwrap(),
+                Some((format!("sha256:{a}"), vec!["postgres".to_string()]))
+            );
+            assert_eq!(both(unreadable, unreadable).unwrap(), None);
+        }
+    }
 }

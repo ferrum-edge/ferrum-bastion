@@ -779,4 +779,76 @@ mod tests {
         }
         assert!(env_file_line("C", "it's").is_err());
     }
+
+    #[test]
+    fn a_value_that_is_empty_or_spans_lines_is_refused_without_showing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeRunner::new();
+        let resolve = |name: &str, text: &str| {
+            std::fs::write(dir.path().join("value.txt"), text).unwrap();
+            Resolver::new(&fake, Redactor::new(), dir.path(), &dir.path().join("s"))
+                .resolve(name, &SecretRef::File("value.txt".into()))
+        };
+        for (text, code) in [
+            ("", "BST-6107"),
+            ("\r\n", "BST-6107"),
+            // The second line would become a setting of its own in an env file.
+            ("first-secret-line\nFERRUM_MODE=database\n", "BST-6108"),
+        ] {
+            let e = resolve("edgeAdminJwt", text).unwrap_err();
+            assert_eq!(e.code, code, "{text:?}");
+            assert!(e.message.contains("edgeAdminJwt"), "{}", e.message);
+            assert!(!e.message.contains("first-secret"), "{}", e.message);
+        }
+        // The key of a certificate has more than one line.
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"; // gitleaks:allow (test stand-in, not a key)
+        let key = resolve("products.edge.frontendTls.keyFile", &format!("{pem}\n"));
+        assert_eq!(key.unwrap().expose(), pem);
+    }
+
+    #[test]
+    fn no_value_can_add_a_line_to_an_env_file() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIB+/=\n-----END PRIVATE KEY-----\n"; // gitleaks:allow (test stand-in, not a key)
+        assert_eq!(
+            env_file_line("K", pem).unwrap(),
+            "K=\"-----BEGIN PRIVATE KEY-----\\nMIIB+/=\\n-----END PRIVATE KEY-----\\n\"\n" // gitleaks:allow (test stand-in, not a key)
+        );
+        for value in [
+            "a\nFERRUM_MODE=database",
+            // It looks like a PEM block, and would end the double quotes or be interpolated.
+            "-----BEGIN PRIVATE KEY-----\n\"\nFERRUM_MODE=database",
+            "-----BEGIN PRIVATE KEY-----\n$HOME",
+        ] {
+            let e = env_file_line("K", value).unwrap_err();
+            assert_eq!(e.code, "BST-6109", "{value:?}");
+            assert!(!e.message.contains("BEGIN"), "{}", e.message);
+        }
+        // Compose does not interpolate between single quotes.
+        assert_eq!(env_file_line("K", "a$HOME#b").unwrap(), "K='a$HOME#b'\n");
+    }
+
+    #[test]
+    fn a_certificate_without_its_key_is_generated_again_as_a_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path().join("secrets"));
+        let pair = || {
+            let sans = ["cp.example.com".to_string()];
+            store.get_or_create_tls("cp", "cp", &sans).unwrap()
+        };
+        let first = pair();
+        assert_eq!(pair(), first, "a complete pair is reused");
+        // A run that was cut off between the two files left only one of them.
+        for lost in ["cp.key", "cp.crt"] {
+            let before = pair();
+            std::fs::remove_file(store.dir.join(lost)).unwrap();
+            let after = pair();
+            assert_ne!(after.0, before.0, "{lost}: the certificate of a lost pair");
+            assert_ne!(after.1, before.1, "{lost}: the key of a lost pair");
+            assert_eq!(pair(), after, "{lost}: the new pair is stored");
+            #[cfg(unix)]
+            for file in ["cp.key", "cp.crt"] {
+                assert_eq!(mode(&store.dir.join(file)), 0o600, "{file}");
+            }
+        }
+    }
 }

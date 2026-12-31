@@ -9,6 +9,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -72,6 +73,63 @@ class EvaluationConfTest(unittest.TestCase):
             self.assertEqual(conf.read_text(encoding="utf-8"), HTTPS_ONLY)
 
 
+class ConfParserTest(unittest.TestCase):
+    """The rules of Ferrum Edge's own parser (docs/configuration.md): another reading would evaluate, or
+    publish, settings that the converted gateway does not have."""
+
+    def test_values_end_where_edge_ends_them(self) -> None:
+        text = ("# FERRUM_A=commented\n\n  FERRUM_B = plain   # why\nFERRUM_C=a#b\nFERRUM_D='kept # inside'  # why\n"
+                'FERRUM_E="it\'s"\nFERRUM_F=x=y\nFERRUM_G=\n')
+        self.assertEqual(ol.parse_conf(text), [
+            ("FERRUM_B", "plain"), ("FERRUM_C", "a#b"), ("FERRUM_D", "kept # inside"), ("FERRUM_E", "it's"),
+            ("FERRUM_F", "x=y"), ("FERRUM_G", "")])
+
+    def test_what_has_no_single_reading_is_refused(self) -> None:
+        for text, why in (("FERRUM_MODE file\n", "line 1: not KEY=value"),
+                          ("\nFERRUM_A='open\n", "line 2 (FERRUM_A): unclosed quote"),
+                          ('FERRUM_A="x" y\n', "text after closing quote"),
+                          ("export FERRUM_A=x\n", "unexpected key"),
+                          ("FERRUM_MODE=file\nFERRUM_MODE=database\n", "sets FERRUM_MODE more than once")):
+            with self.subTest(text=text), self.assertRaisesRegex(ol.Refused, re.escape(why)):
+                ol.parse_conf(text)
+
+    def test_ports_are_numbers_that_a_listener_can_have(self) -> None:
+        for value in ("-1", "65536", "http", "80 80", ""):
+            with self.subTest(value=value), self.assertRaisesRegex(ol.Refused, "FERRUM_PROXY_HTTP_PORT"):
+                listeners(f"FERRUM_PROXY_HTTP_PORT='{value}'\n")
+
+
+class EnvFileTest(unittest.TestCase):
+    def env_file(self, text: str) -> str:
+        with tempfile.TemporaryDirectory() as d:
+            conf, out = Path(d, "ferrum.conf"), Path(d, "ferrum.env")
+            conf.write_text(text, encoding="utf-8")
+            try:
+                ol.render_env(str(conf), str(out))
+            finally:
+                self.written = out.exists()
+            return out.read_text(encoding="utf-8")
+
+    def test_every_setting_is_one_line(self) -> None:
+        text = self.env_file("FERRUM_MODE=file\nFERRUM_TRUSTED_PROXIES='192.0.2.0/24,2001:db8::/32'\n")
+        self.assertEqual([line for line in text.splitlines() if line and not line.startswith("#")],
+                         ["FERRUM_MODE=file", "FERRUM_TRUSTED_PROXIES=192.0.2.0/24,2001:db8::/32"])
+
+    def test_a_value_that_an_env_file_would_change_is_refused_unnamed(self) -> None:
+        for value in ("'zq9 b'", "zq9$HOME", "'zq9`id`'", "zq9\\b", "zq9#b", "\"zq9's\"", ""):
+            with self.subTest(value=value):
+                with self.assertRaises(ol.Refused) as refused:
+                    self.env_file(f"FERRUM_MODE=file\nFERRUM_REAL_IP_HEADER={value}\n")
+                self.assertIn("FERRUM_REAL_IP_HEADER", str(refused.exception))
+                self.assertNotIn("zq9", str(refused.exception))
+                self.assertFalse(self.written)
+
+    def test_only_file_mode_is_evaluated(self) -> None:
+        for mode in ("FERRUM_MODE=database\n", ""):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ol.Refused, "FERRUM_MODE=file"):
+                self.env_file(mode + "FERRUM_LOG_LEVEL=info\n")
+
+
 def write_stack(directory: str, *options: str) -> str:
     conf, stack = Path(directory, "ferrum.conf"), Path(directory, "ferrum-stack.yaml")
     conf.write_text("FERRUM_MODE=file\nFERRUM_PROXY_HTTPS_PORT=8443\n", encoding="utf-8")
@@ -107,6 +165,16 @@ class StackTest(unittest.TestCase):
                 self.assertEqual(len(reasons), 1)
                 self.assertTrue(reasons[0].startswith(key + " "), reasons)
                 self.assertNotIn(value, reasons[0])
+
+    def test_secret_material_and_reserved_settings_never_enter_the_stack(self) -> None:
+        for key in ("FERRUM_ADMIN_JWT_SECRET", "FERRUM_REDIS_PASSWORD", "FERRUM_AI_TOKEN_VAULT", "FERRUM_X_API_KEY",
+                    "FERRUM_DB_URL", "FERRUM_CLIENT_CREDENTIALS", "FERRUM_WEBHOOK_AWS"):
+            with self.subTest(key=key):
+                ok, reasons, passthrough = ol.stack_expressible({"FERRUM_MODE": "file", key: "never-shown"})
+                self.assertFalse(ok)
+                self.assertEqual(passthrough, {})
+                self.assertEqual(len(reasons), 1)
+                self.assertNotIn("never-shown", reasons[0])
 
 
 if __name__ == "__main__":

@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Tests for the scripts of the pipeline templates (`bastion-plan.sh`, `bastion-deploy.sh`, `cluster-login.sh`), for the
+  unit that fetches the Key Vault secrets of an Azure fleet, and for further failure cases of the CLI, the installer,
+  the migration helpers and the GitForgeOps bootstrap.
+
 ### Fixed
 
 - A run recorded after a history entry that was cut off (the earlier run was killed, or the disk was full, while it
@@ -20,14 +26,15 @@ All notable changes to this project are documented here. The format follows
   kubeconfig, and when it succeeded without telling: no revisions, a status such as `unknown`, or only later ones (Helm
   leaves out revisions that it cannot decode). Now it goes on only with Helm's own `release: not found`, or with a
   history that starts at revision 1, has no gap and holds nothing but failed and pending attempts; anything else stops
-  with BST-6113, in `destroy` too. That Helm keeps no history does not prove that Nexus never existed, so the other
-  checks of these steps still apply. Moving the same key between sources that Bastion can verify does not depend on
-  this.
+  with BST-6113, in `destroy` too. Bastion cannot notice when Helm leaves out only the last revisions. That Helm keeps
+  no history does not prove that Nexus never existed, so the other checks of these steps still apply. Moving the same
+  key between sources that Bastion can verify does not depend on this.
 - When the generated `ferrum-cp-grpc-tls` Secret was lost, a deployment that stopped between writing it again and
   updating `ferrum-cp-grpc-ca` left data planes with the CA of the earlier chain, and later deployments kept it. A
   deployment now replaces a `ferrum-cp-grpc-ca` of its own that does not hold the CA of `ferrum-cp-grpc-tls`. One that
-  holds it, alone or in a bundle, is kept, and a Secret that Bastion does not own is still refused. Restart data planes
-  that do not connect afterwards.
+  holds it, alone or in a bundle, is kept, and a Secret that Bastion does not own is still refused. If you replaced the
+  certificate in `ferrum-cp-grpc-tls` by hand, put the new CA into its `ca.crt` too, or the next deployment brings the
+  old CA back. Restart data planes that do not connect afterwards.
 - `pipelines/scripts/bastion-plan.sh` without `BASTION_STATE_DIR`, and `cloud-native/gcp/deploy.sh` without `--secret`,
   stopped with "unbound variable" in the Bash 3.2 of macOS.
 - When a generated TLS certificate of the Compose store had lost its key, a run that was cut off while it replaced the
@@ -37,8 +44,8 @@ All notable changes to this project are documented here. The format follows
 - The unit that fetches Key Vault secrets on Azure (the scale set blueprint and the standalone VM of
   `cloud-native/azure`) stored a cut-off value when the system accepted only a part of a write. The script is part of
   the custom data, which Azure applies when it provisions an instance: the next plan of a fleet with `edge_secrets`
-  changes the model of the scale set, and existing instances get the fix only when they are reimaged, one batch at a
-  time ([how](terraform/blueprints/azure-vmss-fleet/README.md#upgrades)). A standalone VM gets it only when it is
+  changes the model of the scale set. Reimage the existing instances, one batch at a time, so that they get the fix
+  ([how](terraform/blueprints/azure-vmss-fleet/README.md#upgrades)). A standalone VM gets it only when it is
   created again from newly rendered custom data.
 - The GitForgeOps bootstrap accepted an environment that inherits itself or an unknown environment when that environment
   names its own Edge namespace, and an `inherits` without a value. The CLI refuses such a stack.
