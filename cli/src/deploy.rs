@@ -663,4 +663,23 @@ mod tests {
         assert!(confirm_env("prod", None, true, yes, "deploy", "BST-5101").is_ok());
         assert!(confirm_env("prod", None, true, no, "deploy", "BST-5101").is_err());
     }
+
+    #[test]
+    fn a_window_that_runs_past_midnight_closes_on_time_on_the_next_day() {
+        // 2026-12-07 is a Monday, the first day of the week here: Sunday is the last.
+        let monday = |h: i64, m: i64| Utc::from_epoch(1_796_601_600 + h * 3600 + m * 60, 0);
+        assert_eq!(monday(0, 0).weekday, 0);
+        let night = mw(&["sun"], "23:30", 120);
+        assert!(!within_window(&night, monday(-1, 29)));
+        assert!(within_window(&night, monday(-1, 30)));
+        assert!(within_window(&night, monday(0, 0)));
+        assert!(within_window(&night, monday(1, 29)));
+        assert!(!within_window(&night, monday(1, 30)), "the end is outside");
+        // It opened on Sunday; Monday evening is not in it.
+        assert!(!within_window(&night, monday(23, 45)));
+        // A start that is not a time opens nothing.
+        for start in ["", "2330", "23:xx"] {
+            assert!(!within_window(&mw(&["sun"], start, 1440), monday(0, 0)));
+        }
+    }
 }

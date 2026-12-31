@@ -209,6 +209,25 @@ class NamespaceTest(unittest.TestCase):
             with self.subTest(word=word):
                 self.assertIn("nexus.enabled must be true or false", nexus(word).stderr)
 
+    def test_a_stack_without_one_certain_reading_stops_the_plan(self) -> None:
+        prod = "    - name: prod\n"
+        cycle = (prod + "      inherits: dev\n" + TARGETS + "    - name: dev\n      inherits: prod\n" + TARGETS)
+        for environments, why in (
+            (cycle, "inherits a cycle or an unknown environment"),
+            (prod + "      inherits: absent\n" + TARGETS, "inherits a cycle or an unknown environment"),
+            (prod + TARGETS + prod + TARGETS, "spec.environments[] must have distinct names"),
+            # YAML keeps the last of two equal keys, the CLI refuses them.
+            (prod + OVERRIDE + OVERRIDE.replace("team-b", "team-a") + TARGETS, "cannot read"),
+            (prod + TARGETS + "---\nkind: FerrumStack\n", "must hold exactly one YAML mapping"),
+            (prod + OVERRIDE.replace("team-b", '"team-b; id"') + TARGETS, "unexpected value for edge_namespace"),
+        ):
+            with self.subTest(why=why, environments=environments):
+                done = self.plan_of(environments)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn(why, done.stderr)
+                self.assertNotIn("team-b; id", done.stderr)
+                self.assertFalse((self.dir / "plan").exists())
+
     def test_a_stack_without_a_namespace_leaves_the_flag_and_the_default(self) -> None:
         done = plan("stack-gateway.yaml")
         self.assertEqual(done.returncode, 0, done.stderr)

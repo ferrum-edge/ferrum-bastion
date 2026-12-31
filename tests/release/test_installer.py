@@ -59,6 +59,32 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("sha256 mismatch", done.stderr)
         self.assertFalse((self.tmp / "bin").exists())
 
+    def test_a_link_in_the_archive_is_not_installed(self) -> None:
+        path = self.tmp / ASSET
+        with tarfile.open(path, "w:gz") as tar:
+            link = tarfile.TarInfo("a/ferrum-bastion")
+            link.type, link.linkname = tarfile.SYMTYPE, "/bin/sh"
+            tar.addfile(link)
+        done = self.install(path)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("found 0", done.stderr)
+        self.assertFalse((self.tmp / "bin").exists())
+
+    def test_refuses_settings_that_do_not_pin_one_asset(self) -> None:
+        asset = self.archive("a/ferrum-bastion")
+        sha256 = hashlib.sha256(asset.read_bytes()).hexdigest()
+        for setting, values in {
+            "BASTION_VERSION": ("", "latest", "main", "v9.9", "v9.9.9/../v1.0.0"),
+            "BASTION_ASSET": ("", "../" + ASSET, "a/" + ASSET, "-o" + ASSET, ASSET + "?x"),
+            "BASTION_SHA256": ("", sha256.upper(), sha256[:-1], sha256 + "0"),
+        }.items():
+            for value in values:
+                with self.subTest(setting=setting, value=value):
+                    done = self.install(asset, **{setting: value})
+                    self.assertEqual(done.returncode, 1, done.stdout)
+                    self.assertIn(setting, done.stderr)
+        self.assertFalse((self.tmp / "bin").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
