@@ -4090,9 +4090,7 @@ fn live_release_values(ex: &Executor, tc: &TargetCtx, release: &str) -> Result<L
         )));
     }
     if !o.success() {
-        // Helm's own answer, not another "not found" (a kube context, a host name).
-        let absent = |l: &str| l.trim().trim_start_matches("Error: ") == "release: not found";
-        return Ok(if o.stderr.lines().any(absent) {
+        return Ok(if exec::helm_release_not_found(&o.stderr) {
             LiveValues::NoRelease
         } else {
             LiveValues::Unread(format!(

@@ -249,7 +249,7 @@ def stack_expressible(conf: dict[str, str]) -> tuple[bool, list[str], dict[str, 
                 reasons.append("FERRUM_LOG_LEVEL has a value that products.edge.logLevel does not accept")
             continue
         if key in LISTENER_KEYS:
-            if key == "FERRUM_PROXY_HTTP_PORT" and value.strip() == "0":
+            if key == "FERRUM_PROXY_HTTP_PORT" and not listeners(conf)["http_enabled"]:
                 reasons.append("FERRUM_PROXY_HTTP_PORT=0 disables the plaintext listener; the Bastion compose "
                                "target always runs it (compose.ports.proxyHttp is 1-65535)")
             continue

@@ -1087,7 +1087,10 @@ pub fn recorded_targets(state: &StateDir, stack: &str, env: &str) -> Result<Vec<
     Ok(names)
 }
 
-/// Append one line to `history/<stack>/<env>.jsonl`.
+/// Append one line to `history/<stack>/<env>.jsonl`. A last line that was cut off while it was
+/// appended is ended first, or the new entry would be lost with it. The callers hold the
+/// environment's [`DeployLock`]; without it, the worst outcome is an empty line, which is not an
+/// entry: the entry and the line break before it are one write.
 pub fn append_history(state: &StateDir, stack: &str, env: &str, entry: &Value) -> Result<()> {
     let p = state.history_file(stack, env);
     if let Some(parent) = p.parent() {
@@ -1095,13 +1098,30 @@ pub fn append_history(state: &StateDir, stack: &str, env: &str, entry: &Value) -
     }
     let mut f = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&p)
         .map_err(|e| BastionError::io(p.display(), e))?;
     crate::util::set_mode(&p, 0o600)?;
-    let line = format!("{}\n", crate::util::canonical_json(entry));
+    let cut_off = ends_mid_line(&mut f).map_err(|e| BastionError::io(p.display(), e))?;
+    let line = format!(
+        "{}{}\n",
+        if cut_off { "\n" } else { "" },
+        crate::util::canonical_json(entry)
+    );
     f.write_all(line.as_bytes())
         .map_err(|e| BastionError::io(p.display(), e))
+}
+
+/// Whether `f` has content that does not end with a line break.
+fn ends_mid_line(f: &mut File) -> std::io::Result<bool> {
+    if f.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    f.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 /// Every entry of the environment's history, oldest first.
@@ -2078,6 +2098,54 @@ mod tests {
             later_run(&state, &r3).unwrap(),
             Some(("r4".into(), "deploy".into()))
         );
+    }
+
+    /// A run killed while it appended its entry leaves half a line. Only that entry is lost: the
+    /// next run, which never recorded its end, still takes the promotion evidence away.
+    #[test]
+    fn an_entry_after_a_cut_off_line_is_kept_and_counts() {
+        let entry = |id: &str, status: &str| {
+            let mut run = RunRecord::new(id, "deploy", "s", "staging", "sha256:x");
+            for st in ["a/deploy", "a/verify"] {
+                run.steps.push(step(st, StepStatus::Succeeded));
+            }
+            run.status = status.into();
+            history_entry(&run, &["a".into()])
+        };
+        let whole = crate::util::canonical_json(&entry("r2", "failed"));
+        // Cut off in the middle, and just before its line break: then the entry is complete.
+        for (tail, kept) in [
+            (&whole[..whole.len() / 2], &["r1", "r3"][..]),
+            (&whole, &["r1", "r2", "r3"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = StateDir::new(dir.path());
+            let append = |e: Value| append_history(&state, "s", "staging", &e).unwrap();
+            let p = state.history_file("s", "staging");
+            // An empty file gets no empty line.
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+            append(entry("r1", "succeeded"));
+            let first = std::fs::read_to_string(&p).unwrap();
+            assert!(first.starts_with('{') && first.ends_with("}\n"), "{first}");
+            std::fs::write(&p, format!("{first}{tail}")).unwrap();
+            append(entry("r3", RUN_STARTED));
+            let history = read_history(&state, "s", "staging").unwrap();
+            assert_eq!(history.iter().map(run_id_of).collect::<Vec<_>>(), kept);
+            assert_eq!(
+                promotion_gaps(&state, "s", "staging", &sources(&["a"], false), "sha256:x")
+                    .unwrap(),
+                [PromotionGap::Unfinished(
+                    "a".into(),
+                    "r3".into(),
+                    "deploy".into()
+                )]
+            );
+            // The line break was missing only once.
+            append(entry("r3", "failed"));
+            let text = std::fs::read_to_string(&p).unwrap();
+            assert_eq!(text.lines().count(), 4, "{text}");
+        }
     }
 
     /// The bounded readers give what the whole history gives: finished, interrupted, resumed and

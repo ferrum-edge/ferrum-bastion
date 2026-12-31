@@ -86,6 +86,15 @@ class StackTest(unittest.TestCase):
         self.assertEqual(edge["frontendTls"], {
             "mode": "existing", "certFile": "tls/eval.crt", "keyFile": {"file": "tls/eval.key"}})
 
+    def test_a_disabled_http_listener_is_not_expressible_however_zero_is_written(self) -> None:
+        for port, enabled in (("0", False), ("00", False), ("08000", True)):
+            with self.subTest(port=port):
+                conf = {"FERRUM_PROXY_HTTP_PORT": port}
+                self.assertEqual(ol.listeners(conf)["http_enabled"], enabled)
+                ok, reasons, _ = ol.stack_expressible(conf)
+                self.assertEqual(ok, enabled)
+                self.assertEqual([r.split("=")[0] for r in reasons], [] if enabled else ["FERRUM_PROXY_HTTP_PORT"])
+
     def test_only_settings_a_compose_target_applies_are_expressible(self) -> None:
         applied = {"FERRUM_MODE": "file", "FERRUM_LOG_LEVEL": "info", "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",
                    "FERRUM_PROXY_HTTPS_PORT": "8443", "FERRUM_FRONTEND_TLS_CERT_PATH": "/s/c.crt"}

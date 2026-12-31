@@ -6632,8 +6632,7 @@ impl<'a> Executor<'a> {
             ));
         }
         if !out.success() {
-            let err_l = out.stderr.to_ascii_lowercase();
-            if err_l.contains("release: not found") || err_l.contains("not found") {
+            if helm_release_not_found(&out.stderr) {
                 return Ok(false);
             }
             return Err(BastionError::failure(
@@ -9722,6 +9721,15 @@ fn is_conflict(stderr: &str) -> bool {
 
 fn is_not_found(stderr: &str) -> bool {
     stderr.contains("(NotFound)") || stderr.contains("not found")
+}
+
+/// Whether `stderr` holds Helm's own answer that a release does not exist (`Error: release: not
+/// found`, Helm 3 and 4). Another "not found" (a credential plugin, a host name, an API type) says
+/// nothing about the release.
+pub fn helm_release_not_found(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|l| l.trim().trim_start_matches("Error: ") == "release: not found")
 }
 
 /// The fields of a coordination Lease Bastion needs.

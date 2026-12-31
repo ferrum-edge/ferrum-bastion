@@ -26,7 +26,7 @@ fi
 ferrum-bastion validate
 # The lock changes only through `ferrum-bastion lock`, reviewed like code (ADR-0004).
 ferrum-bastion lock --check
-ferrum-bastion "${state_args[@]}" plan --env "$env_name" -o json > "$out"
+ferrum-bastion ${state_args[@]+"${state_args[@]}"} plan --env "$env_name" -o json > "$out"
 
 summary="${BASTION_SUMMARY:-${GITHUB_STEP_SUMMARY:-}}"
 if [[ -n "$summary" ]]; then

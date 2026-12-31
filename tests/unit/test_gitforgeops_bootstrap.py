@@ -97,6 +97,18 @@ class NamespaceTest(unittest.TestCase):
                 self.assertNotIn("team-a/", done.stdout)
                 self.assertFalse((self.dir / "plan").exists())
 
+    def test_an_override_does_not_hide_an_invalid_chain(self) -> None:
+        # The CLI refuses these stacks (BST-1011), whether or not an environment names its own namespace.
+        own = "      overrides: {products: {edge: {namespace: team-a}}}\n" + TARGETS
+        for chain in ("    - name: prod\n      inherits: prod\n" + own,
+                      "    - name: prod\n      inherits: absent\n" + own,
+                      "    - name: prod\n      inherits: dev\n" + own + "    - name: dev\n      inherits: prod\n" + own):
+            with self.subTest(chain=chain):
+                done = self.plan_of(chain)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("environment prod: inherits a cycle or an unknown environment", done.stderr)
+                self.assertFalse((self.dir / "plan").exists())
+
     def test_the_namespace_of_all_requested_environments_is_accepted(self) -> None:
         for name, environments in OVERRIDES.items():
             with self.subTest(override=name):

@@ -4881,6 +4881,89 @@ fn kubernetes_verify_and_drift_check_the_deployed_releases() {
     }
 }
 
+/// The remote key of a first deployment that never reached Nexus may be corrected, because no
+/// Nexus ever used it. Only Helm's own "release: not found" proves that; any other "not found"
+/// stops the deployment (BST-6113) before a Secret or a release changes.
+#[test]
+fn only_helms_own_answer_proves_that_nexus_was_never_deployed() {
+    let f = k8s_fixture();
+    let eso = |key: &str| {
+        format!(
+            "{{externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/{key}}}}}"
+        )
+    };
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging
+      overrides:
+        products:
+          foundry: {{enabled: false}}
+          edge: {{admin: {{tls: {{mode: existing, kubernetesSecret: existing-admin-tls}}}}}}
+        databases:
+          edge: {{engine: postgres, ownership: referenced, url: {}}}
+          nexus: {{engine: postgres, ownership: referenced, url: {}}}
+        secrets:
+          edgeAdminJwt: {}
+          edgeBasicAuthHmac: {}
+          edgeMetricsBearer: {}
+          nexusSecretKey: {}
+          nexusBootstrapToken: {}
+",
+            eso("edge-db"),
+            eso("nexus-db"),
+            eso("edge-jwt"),
+            eso("edge-hmac"),
+            eso("edge-metrics"),
+            eso("nexus-key-typo"),
+            eso("nexus-bootstrap"),
+        ),
+    );
+    f.lock();
+    let cluster = Shared::default();
+    object(&cluster, "secret", "existing-admin-tls", "{}");
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "the typo never syncs: {doc:#}");
+
+    edit_stack(&f, "staging/nexus-key-typo", "staging/nexus-key-fixed");
+    f.lock();
+    let key =
+        base64::engine::general_purpose::STANDARD.encode("a-valid-nexus-key-of-32-characters!!");
+    cluster.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key}),
+    );
+    let deploy = |stderr: &str| {
+        let fake = k8s_fake_on(&cluster);
+        fake.fail(&["helm", "history", "ferrum-nexus"], 1, stderr);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        let asked = !find(&fake.calls(), &["helm", "history", "ferrum-nexus"]).is_empty();
+        assert!(asked, "{doc:#}");
+        let upgraded = !find(&fake.calls(), &["helm", "upgrade"]).is_empty();
+        (code, doc, upgraded)
+    };
+    // What Helm prints without the credential plugin of the context, and for a host name or an
+    // API type that does not exist.
+    for stderr in [
+        "Error: kubernetes cluster unreachable: Get \"https://k8s.example.com/version\": getting credentials: exec: executable aws not found\n\nIt looks like you are trying to use a client-go credential plugin that is not installed.\n",
+        "Error: kubernetes cluster unreachable: dial tcp: lookup k8s.example.com: host not found\n",
+        "Error: query: failed to query with labels: the server could not find the requested resource: not found\n",
+    ] {
+        let (code, doc, upgraded) = deploy(stderr);
+        assert_ne!(code, 0, "{stderr}: {doc:#}");
+        let text = doc.to_string();
+        assert!(
+            text.contains("BST-6113") && text.contains("could not read helm history"),
+            "{stderr}: {doc:#}"
+        );
+        assert!(!upgraded, "{stderr}: {doc:#}");
+    }
+    let (code, doc, upgraded) = deploy("Error: release: not found\n");
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(upgraded);
+}
+
 /// Only Helm's own "release: not found" says that a release is gone. Every other failure, and
 /// values that are none, leave it unknown: `not-checked` with the reason, which
 /// `--fail-on-drift` still fails on.
