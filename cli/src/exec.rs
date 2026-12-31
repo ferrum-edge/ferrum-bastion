@@ -9772,7 +9772,8 @@ pub fn helm_release_not_found(stderr: &str) -> bool {
 pub struct LeaseState {
     pub holder: String,
     pub renew: Option<i64>,
-    pub duration: i64,
+    /// `spec.leaseDurationSeconds`; `None` unless it is a positive whole number.
+    pub duration: Option<i64>,
     pub resource_version: String,
     pub transitions: i64,
     /// `spec.acquireTime` as written (kept when the holder renews the Lease).
@@ -9782,12 +9783,15 @@ pub struct LeaseState {
 }
 
 impl LeaseState {
-    /// Held by another run and not expired. A holder without a readable renewTime counts as
-    /// live (fail closed; `--force-unlock` takes it over).
+    /// Held by another run and not expired. A holder without a readable renewTime or a positive
+    /// duration counts as live, as in the generated scripts (fail closed; `--force-unlock` takes
+    /// it over).
     pub fn held_by_other(&self, run_id: &str, now: i64) -> bool {
-        !self.holder.is_empty()
-            && self.holder != run_id
-            && self.renew.is_none_or(|r| r + self.duration > now)
+        let expired = match (self.renew, self.duration) {
+            (Some(renew), Some(duration)) => renew.saturating_add(duration) <= now,
+            _ => false,
+        };
+        !self.holder.is_empty() && self.holder != run_id && !expired
     }
 }
 
@@ -9811,7 +9815,7 @@ pub fn parse_lease(text: &str) -> Option<LeaseState> {
         duration: v
             .pointer("/spec/leaseDurationSeconds")
             .and_then(Value::as_i64)
-            .unwrap_or(0),
+            .filter(|d| *d > 0),
         resource_version: rv.to_string(),
         transitions: v
             .pointer("/spec/leaseTransitions")
@@ -10586,6 +10590,20 @@ mod tests {
         let l = parse_lease(r#"{"metadata":{"resourceVersion":"1"},"spec":{"holderIdentity":"run-a","renewTime":"garbage"}}"#)
             .unwrap_or_else(|| panic!("lease"));
         assert!(l.held_by_other("run-b", i64::MAX / 2));
+        // No usable duration: live too, however old the renewal is.
+        for duration in [
+            "",
+            r#","leaseDurationSeconds":0"#,
+            r#","leaseDurationSeconds":-5"#,
+        ] {
+            let l = parse_lease(&format!(
+                r#"{{"metadata":{{"resourceVersion":"1"}},"spec":{{"holderIdentity":"run-a","renewTime":"2026-01-01T00:00:00Z"{duration}}}}}"#
+            ))
+            .unwrap_or_else(|| panic!("lease"));
+            assert!(l.renew.is_some());
+            assert!(l.held_by_other("run-b", i64::MAX / 2), "{duration:?}");
+            assert!(!l.held_by_other("run-a", i64::MAX / 2), "{duration:?}");
+        }
         let l = parse_lease(r#"{"metadata":{"resourceVersion":"1","labels":{"a":"b"}},"spec":{}}"#)
             .unwrap_or_else(|| panic!("lease"));
         assert_eq!(l.labels, json!({"a": "b"}));

@@ -35,6 +35,10 @@ All notable changes to this project are documented here. The format follows
   holds it, alone or in a bundle, is kept, and a Secret that Bastion does not own is still refused. If you replaced the
   certificate in `ferrum-cp-grpc-tls` by hand, put the new CA into its `ca.crt` too, or the next deployment brings the
   old CA back. Restart data planes that do not connect afterwards.
+- A coordination Lease that names another run but has no duration counted as expired, so the next `deploy` or `destroy`
+  took it over at once. It now counts as held, as in the generated `deploy.sh` and `uninstall.sh`, until
+  `deploy --force-unlock` takes it over. Bastion always writes a duration, so this concerns only a Lease that something else
+  changed.
 - `pipelines/scripts/bastion-plan.sh` without `BASTION_STATE_DIR`, and `cloud-native/gcp/deploy.sh` without `--secret`,
   stopped with "unbound variable" in the Bash 3.2 of macOS.
 - When a generated TLS certificate of the Compose store had lost its key, a run that was cut off while it replaced the
