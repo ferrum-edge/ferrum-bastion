@@ -160,7 +160,7 @@ write_results() {
     printf '| Test backend image | `%s` (present before run: %s) |\n\n' "$backend_image" "$pre_backend"
     printf '| # | Scenario | Result | Wall clock (s) | Checks |\n|---|---|---|---|---|\n'
     local row
-    for row in "${result_rows[@]}"; do printf '%s\n' "$row"; done
+    for row in ${result_rows[@]+"${result_rows[@]}"}; do printf '%s\n' "$row"; done
   } > "$results_file"
   log "results written to $results_file"
   cp "$results_file" "$evidence/RESULTS.md" 2>/dev/null || true
@@ -208,10 +208,10 @@ capture_evidence() { # <scenario dir> <project> <label> [extra -f files...]
   for f in "$@"; do files+=("$f"); done
   {
     printf '## %s (project %s)\n\n```\n' "$label" "$project"
-    compose_p "$dir" "${files[@]}" -- ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.Image}}' 2>&1 || true
+    compose_p "$dir" ${files[@]+"${files[@]}"} -- ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.Image}}' 2>&1 || true
     printf '```\n\n'
   } | redact >> "$evidence/summary.md"
-  compose_p "$dir" "${files[@]}" -- logs --no-color --timestamps 2>&1 | redact > "$evidence/$label.log" || true
+  compose_p "$dir" ${files[@]+"${files[@]}"} -- logs --no-color --timestamps 2>&1 | redact > "$evidence/$label.log" || true
 }
 rand_hex() { openssl rand -hex "$1"; }
 

@@ -88,7 +88,12 @@ def write_secret(directory, env_name, value, gid):
     try:
         os.fchown(fd, 0, gid)
         os.fchmod(fd, 0o440)
-        os.write(fd, data)
+        rest = memoryview(data)
+        while rest:  # os.write may accept only a part
+            written = os.write(fd, rest)
+            if written == 0:
+                raise OSError(f"{env_name}: no progress while writing")
+            rest = rest[written:]
         os.fsync(fd)
     finally:
         os.close(fd)

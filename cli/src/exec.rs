@@ -6620,10 +6620,13 @@ impl<'a> Executor<'a> {
     }
 
     /// Return `Ok(true)` iff Helm history for `ferrum-nexus` records at least one revision that
-    /// reached `deployed` or `superseded`, or `Ok(false)` when no release exists or only failed/
-    /// pending-install revisions exist. Fails closed (`BST-6113`) on read/parse errors.
+    /// reached `deployed` or `superseded`, or `Ok(false)` when no release exists or all of its
+    /// revisions, from the first on, are failed or pending. Fails closed (`BST-6113`) on read/parse
+    /// errors and on a history that proves neither.
     pub fn helm_nexus_ever_deployed(&self, tc: &TargetCtx) -> Result<bool> {
-        let spec = tc.helm(&["history", "ferrum-nexus", "-o", "json"]);
+        let spec = tc
+            .helm(&["history", "ferrum-nexus", "-o", "json"])
+            .env("HELM_DEBUG", "false");
         let out = self.probe(&spec)?;
         if out.timed_out {
             return Err(BastionError::failure(
@@ -6632,8 +6635,7 @@ impl<'a> Executor<'a> {
             ));
         }
         if !out.success() {
-            let err_l = out.stderr.to_ascii_lowercase();
-            if err_l.contains("release: not found") || err_l.contains("not found") {
+            if helm_release_not_found(&out.stderr) {
                 return Ok(false);
             }
             return Err(BastionError::failure(
@@ -6644,22 +6646,41 @@ impl<'a> Executor<'a> {
                 ),
             ));
         }
-        let trimmed = out.stdout.trim();
-        if trimmed.is_empty() {
-            return Ok(false);
-        }
-        let revs: Vec<Value> = serde_json::from_str(trimmed).map_err(|e| {
+        let revs: Vec<Value> = serde_json::from_str(out.stdout.trim()).map_err(|e| {
             BastionError::failure(
                 "BST-6113",
                 format!("helm history ferrum-nexus returned invalid JSON ({e})"),
             )
         })?;
-        Ok(revs.iter().any(|r| {
+        let all: Vec<&str> = revs
+            .iter()
+            .map(|r| r["status"].as_str().unwrap_or_default())
+            .collect();
+        if all.iter().any(|s| matches!(*s, "deployed" | "superseded")) {
+            return Ok(true);
+        }
+        // Helm leaves out revisions it cannot decode, so a list that is empty or has a gap proves
+        // nothing; nor does a status other than those of an attempt that did not get as far as
+        // `deployed`.
+        let mut numbers: Vec<Option<u64>> = revs.iter().map(|r| r["revision"].as_u64()).collect();
+        numbers.sort_unstable();
+        let complete = numbers.iter().copied().eq((1..).map(Some).take(revs.len()));
+        let attempt = |s: &&str| {
             matches!(
-                r.get("status").and_then(Value::as_str),
-                Some("deployed" | "superseded")
+                *s,
+                "failed" | "pending-install" | "pending-upgrade" | "pending-rollback"
             )
-        }))
+        };
+        if all.is_empty() || !complete || !all.iter().all(attempt) {
+            return Err(BastionError::failure(
+                "BST-6113",
+                "helm history ferrum-nexus does not show whether Nexus was ever deployed",
+            )
+            .with_hint(
+                "check `helm history ferrum-nexus` and the Secrets sh.helm.release.v1.ferrum-nexus.* in the namespace",
+            ));
+        }
+        Ok(false)
     }
 
     /// Return `Ok(true)` iff Helm currently lists an installed (any status, including failed)
@@ -8149,28 +8170,39 @@ impl<'a> Executor<'a> {
             let Some((ca, owner)) = ca_owner else {
                 continue;
             };
-            if owner == LiveOwner::Ours && fresh_ca.is_none() {
+            let live_ca = |name: &str| -> Result<String> {
+                let out = self.run_read(&tc.kubectl(&[
+                    "get",
+                    "secret",
+                    name,
+                    "-o",
+                    "jsonpath={.data.ca\\.crt}",
+                ]))?;
+                let pem = base64::engine::general_purpose::STANDARD
+                    .decode(out.stdout.trim())
+                    .map_err(|e| {
+                        BastionError::failure("BST-6201", format!("{name}: ca.crt: {e}"))
+                    })?;
+                Ok(String::from_utf8_lossy(&pem).into_owned())
+            };
+            let is_fresh = fresh_ca.is_some();
+            let ca_pem = match fresh_ca {
+                Some(p) => p,
+                None => live_ca(&g.name)?,
+            };
+            // A CA Secret of ours is kept when it holds the CA of the server Secret, whatever the
+            // line breaks of a bundle are. One that does not is of an earlier chain: a run stopped
+            // between the writes of the two.
+            let compact = |pem: &str| pem.split_whitespace().collect::<String>();
+            if owner == LiveOwner::Ours
+                && !is_fresh
+                && (tls_owner != LiveOwner::Ours
+                    || ca_pem.trim().is_empty()
+                    || compact(&live_ca(ca)?).contains(&compact(&ca_pem)))
+            {
                 record(false, ca);
                 continue;
             }
-            let ca_pem = match fresh_ca {
-                Some(p) => p,
-                None => {
-                    let out = self.run_read(&tc.kubectl(&[
-                        "get",
-                        "secret",
-                        &g.name,
-                        "-o",
-                        "jsonpath={.data.ca\\.crt}",
-                    ]))?;
-                    let pem = base64::engine::general_purpose::STANDARD
-                        .decode(out.stdout.trim())
-                        .map_err(|e| {
-                            BastionError::failure("BST-6201", format!("{}: ca.crt: {e}", g.name))
-                        })?;
-                    String::from_utf8_lossy(&pem).into_owned()
-                }
-            };
             let manifest = self.secret_manifest(
                 ns,
                 ca,
@@ -8178,7 +8210,7 @@ impl<'a> Executor<'a> {
                 &[("ca.crt".into(), SecretValue::new(ca_pem))],
                 &[],
             );
-            // A freshly generated chain replaces a CA Secret of ours from an earlier chain.
+            // The current chain replaces a CA Secret of ours from an earlier chain.
             let update = owner == LiveOwner::Ours;
             record(self.put_secret(tc, ns, ca, manifest, update)?, ca);
         }
@@ -9722,6 +9754,17 @@ fn is_conflict(stderr: &str) -> bool {
 
 fn is_not_found(stderr: &str) -> bool {
     stderr.contains("(NotFound)") || stderr.contains("not found")
+}
+
+/// Whether `stderr` holds Helm's own answer that a release does not exist (`Error: release: not
+/// found`, Helm 3 and 4), which it prints last. Another "not found" (a credential plugin, a host
+/// name, an API type) says nothing about the release, nor does what a plugin printed before Helm's
+/// own error. Run the command with `HELM_DEBUG=false`: Helm 3 prints more after the error with it.
+pub fn helm_release_not_found(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .is_some_and(|l| l.trim().trim_start_matches("Error: ") == "release: not found")
 }
 
 /// The fields of a coordination Lease Bastion needs.

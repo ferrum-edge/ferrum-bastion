@@ -77,7 +77,7 @@ write_results() {
       "$(docker info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null || echo n/a)"
     printf -- '- Target: %s (systemd PID 1, privileged container)\n\n' "$image"
     printf '| Step | Result | Seconds |\n|---|---|---|\n'
-    printf '%s\n' "${results[@]}"
+    printf '%s\n' ${results[@]+"${results[@]}"}
   } >"$evidence/RESULTS.md"
 }
 

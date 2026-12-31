@@ -58,7 +58,7 @@ head -1 "$user_data" | grep -qx '#cloud-config' || fail "--user-data is not a cl
 for cidr in "${proxy_cidrs[@]}"; do
   [[ "$cidr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || fail "invalid --proxy-cidr: $cidr"
 done
-for secret in "${secrets[@]}"; do
+for secret in ${secrets[@]+"${secrets[@]}"}; do
   [[ "$secret" =~ ^projects/[^/]+/secrets/[A-Za-z0-9_-]+$ ]] || fail "--secret must be projects/<p>/secrets/<s>: $secret"
 done
 # render.sh prints the --secret arguments matching the user-data's _GCP references. A reference
@@ -90,7 +90,7 @@ fi
 run gcloud iam service-accounts create "${name}-edge" --project "$project" \
   --display-name "Ferrum Edge ${name}" \
   --description "Ferrum Bastion: reads only the Secret Manager secrets declared for this VM."
-for secret in "${secrets[@]}"; do
+for secret in ${secrets[@]+"${secrets[@]}"}; do
   secret_project="$(cut -d/ -f2 <<<"$secret")"
   secret_id="$(cut -d/ -f4 <<<"$secret")"
   run gcloud secrets add-iam-policy-binding "$secret_id" --project "$secret_project" \

@@ -93,7 +93,7 @@ finish() {
     echo
     echo "| # | Scenario | Result | Wall clock (s) | Checks |"
     echo "|---|---|---|---|---|"
-    printf '%s\n' "${rows[@]}"
+    printf '%s\n' ${rows[@]+"${rows[@]}"}
   } > "$results_file"
   if [ "${BASTION_E2E_KEEP:-0}" != 1 ]; then rm -rf "$work"; fi
 }
