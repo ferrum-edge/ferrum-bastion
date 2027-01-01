@@ -8,6 +8,10 @@ All eight Ferrum repositories use the byte-identical PolyForm Noncommercial 1.0.
 `LICENSE-COMMERCIAL.md` (commercial use requires a license from Ferrum Edge LLC). No product
 implements license keys or activation.
 
+Update (2027-01-01): Ferrum Alloy and Ferrum Anvil moved to Apache-2.0 on `main` and for every
+release after 1.7.0.
+That does not change this decision: Bastion follows Ferrum Edge and the other products.
+
 ## Decision
 - Bastion uses the same dual-license files and the same `Required Notice` line.
 - Bastion does not invent license activation, does not collect license keys, and adds no telemetry.
