@@ -297,7 +297,8 @@ Suite 2027.01.0 has Edge and Nexus 1.7.0. This is a summary of what their docume
   is due and SMTP is configured. The Nexus guide has the query that finds them.
 - **No new settings, and the `FERRUM_*` defaults stay.**
 - **Going back to 1.6.0 works without a restore**, and keeps what was written since the upgrade: follow [Going
-  back](#going-back), but leave out step 2. Always put both products back. Remove the path
+  back](#going-back), but leave out step 2. The databases then stay as they are, so in step 3 keep the **current**
+  secrets, not those of the backup. Always put both products back. Remove the path
   `$.candidates[*].groundingMetadata` first if you added it to an `ai_semantic_firewall`: Edge 1.6.0 refuses it. The
   products do not support downgrades, so keep the backup, and restore it if 1.6.0 does not work as before.
 

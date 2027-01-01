@@ -263,6 +263,9 @@ overlay's nginx and oauth2-proxy.
 Edge in database mode migrates its database when the new version starts, Nexus only with its migrate command. An older
 Edge or Nexus refuses a migrated database, so the backup is the only way back.
 
+Go one suite at a time, as the CLI does: nothing here stops a longer step, and the project has not tested one. From the
+1.5.0 products, go to 1.6.0 first, with all steps below.
+
 1. Stop Nexus: `docker compose --env-file bastion.env stop nexus`. Let nobody write through the Edge admin API until step 5
    is done: going back loses such writes.
 2. Back up every database that is in use, all together, and keep the old `bastion.env` and the secrets directory. `<backup>`
@@ -285,8 +288,9 @@ Edge or Nexus refuses a migrated database, so the backup is the only way back.
 
    A failed `pg_dump` leaves an empty file behind: check every exit status.
 3. Change the image digests in `bastion.env` and run `docker compose --env-file bastion.env up -d --wait edge`.
-4. If the new Nexus release has schema migrations (1.5.0 and 1.6.0 do, 1.7.0 has none), run `docker compose --env-file
-   bastion.env run --rm --no-deps nexus node server/dist/db/migrate-cli.js` (ferrum-nexus `docs/operations.md`).
+4. If the new Nexus release has schema migrations (1.5.0 and 1.6.0 do, 1.7.0 has none of its own), run `docker compose
+   --env-file bastion.env run --rm --no-deps nexus node server/dist/db/migrate-cli.js` (ferrum-nexus
+   `docs/operations.md`).
 5. `docker compose --env-file bastion.env up -d --wait`.
 
 The [upgrade guide](../../docs/guides/upgrading.md) has the checks for each step and the way back.
