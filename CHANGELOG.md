@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **VM targets: a deployment that was cut off could leave the old version running.** If `deploy` ended after it had
+  installed a new Edge, Foundry or Nexus, or new settings, and before it restarted the service, the next `deploy` found
+  nothing to change and reported success. `deploy` now restarts a service that still runs with what was installed
+  before. `verify` fails on such a service, also when somebody changed its unit or env file by hand and did not restart
+  it. Deploy again in that case.
+
 ## [1.7.0] - 2027-01-01
 
 New stacks start on suite `2027.01.0`, the 1.7.0 releases of the Ferrum products.

@@ -18,7 +18,7 @@ nothing and the engine must already be there.
 |---|---|
 | `ansible.cfg` | Inventory `inventory.yml`, roles from `roles/`, `become: true`, SSH pipelining |
 | `playbooks/site.yml` | Converge: host prep, container runtime (where needed), Edge control planes, then gateways/data planes (both rolling: `serial`, default 1, health gate per host, `max_fail_percentage: 0`), Foundry, Nexus |
-| `playbooks/verify.yml` | Read-only checks: units enabled and active, health endpoints, binary sha256, env file permissions, ownership record |
+| `playbooks/verify.yml` | Read-only checks: units enabled and active, services running with what is installed, health endpoints, binary sha256, env file permissions, ownership record |
 | `playbooks/upgrade.yml` | Ownership check, then rolling upgrade: CP one at a time, then gateways/DPs (`serial`, default 1), health gate per host, `max_fail_percentage: 0` |
 | `playbooks/remove.yml` | Removes what Bastion installed; needs `-e bastion_remove_confirm=<environment>` |
 | `playbooks/drift.yml` | `site.yml` in check mode; refuses to run without `--check` |
@@ -183,6 +183,10 @@ installer per host: re-rendered user data no longer applies to it.
   previous configuration. The staged binary runs from `ferrum_edge_download_dir`
   (`/var/cache/ferrum-bastion`): on a host that mounts it `noexec` the validation fails, before anything Edge runs from changes.
 - **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
+  A run can end after such a change and before the restart. So every run also restarts an Edge,
+  Foundry or Nexus whose process runs another binary than the installed one, started before its unit
+  or an env file was written, or started from a unit that systemd has not loaded again since.
+  `verify.yml` fails on such a service.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`). `site.yml` (and so
   `ferrum-bastion deploy`) converges Edge control planes, then gateways and data planes, one host
   at a time: each host restarts and reports `/health` ready before the next starts, and the first

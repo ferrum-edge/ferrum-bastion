@@ -140,6 +140,26 @@
     mode: "0644"
   notify: Restart ferrum-foundry
 
+# An earlier run may have ended after it installed something and before the restart (ferrum_host's
+# tasks/outdated_service.yml): nothing changes now, so the tasks above do not notify.
+- name: Compare the running Foundry with what is installed
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: outdated_service.yml
+  vars:
+    ferrum_host_outdated_unit: ferrum-foundry.service
+    ferrum_host_outdated_files:
+      - /etc/systemd/system/ferrum-foundry.service
+      - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
+      - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+
+- name: Restart Foundry if it still runs with what was installed before
+  ansible.builtin.debug:
+    msg: "ferrum-foundry.service is outdated: {{ ferrum_host_outdated_reasons | join('; ') }}; restarting it"
+  changed_when: true
+  notify: Restart ferrum-foundry
+  when: ferrum_host_outdated_reasons | length > 0
+
 - name: Apply pending restarts
   ansible.builtin.meta: flush_handlers
 
