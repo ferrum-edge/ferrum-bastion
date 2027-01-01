@@ -56,6 +56,7 @@
       - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
       - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
       - "{{ ferrum_foundry_service_record }}"
+      - "{{ ferrum_foundry_service_record }}.tmp"
     ferrum_host_check_container_backed: true
     ferrum_host_check_runtime_bin: "{{ ferrum_foundry_runtime_bin }}"
     ferrum_host_check_container_name: "{{ ferrum_foundry_container_name }}"
@@ -149,6 +150,14 @@
     group: root
     mode: "0644"
   notify: Restart ferrum-foundry
+
+- name: Note what is installed before Foundry restarts
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_service_state.yml
+  vars:
+    ferrum_host_service: "{{ ferrum_foundry_service }}"
+    ferrum_host_state_mode: prepare
 
 # An earlier run may have ended after it installed something and before the restart (ferrum_host's
 # tasks/outdated_service.yml): nothing changes now, so the tasks above do not notify.

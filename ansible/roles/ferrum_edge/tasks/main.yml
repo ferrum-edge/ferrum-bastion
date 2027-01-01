@@ -113,6 +113,7 @@
       - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
       - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
       - "{{ ferrum_edge_service_record }}"
+      - "{{ ferrum_edge_service_record }}.tmp"
       - "{{ ferrum_edge_resources_path }}"
       - "{{ ferrum_edge_binary_path }}"
       - "{{ ferrum_edge_download_dir }}"
@@ -350,6 +351,14 @@
     - >-
       not ferrum_edge_mounted.exists
       or (ferrum_edge_mounted.dev, ferrum_edge_mounted.inode) != (ferrum_edge_live.dev, ferrum_edge_live.inode)
+
+- name: Note what is installed before Edge restarts or reloads
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_service_state.yml
+  vars:
+    ferrum_host_service: "{{ ferrum_edge_service }}"
+    ferrum_host_state_mode: prepare
 
 # An earlier run may have ended after it installed something and before the restart or the reload
 # (ferrum_host's tasks/outdated_service.yml): nothing changes now, so the tasks above do not notify.

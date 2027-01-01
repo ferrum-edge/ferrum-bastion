@@ -193,11 +193,13 @@ installer per host: re-rendered user data no longer applies to it.
   keyed digest of each file that the process has read, but no secret value, and only root can read it.
   The first run on a host writes the record and restarts nothing for it. If you delete it, the next
   run writes it again. A run that ends between the restart or reload and the update of the record costs
-  one more restart or reload.
+  one more restart or reload. A unit or drop-in with a new time and the same content costs one too.
+  A run fails if one of the files changes after the run has started to restart or reload the service,
+  by another run on the same host or by hand: the service may not have read it. Deploy again.
   The time of a file decides only without a record (an earlier version's run was cut off, or the record
-  was deleted), and when somebody changed a file, started the service with it and changed it back by
-  hand. Not noticed there: a file that was written within about a second of the start or reload, one
-  that ansible-core before 2.17.5 replaced (it keeps the old time), and any file if the host's clock was
+  was deleted), and when a file was changed and changed back and the service started in between. Not
+  noticed there: a file that was written within about a second of the start or reload, one that
+  ansible-core before 2.17.5 replaced (it keeps the old time), and any file if the host's clock was
   changed since. The record shows that Edge got the signal to reload, not that it accepted the document.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`). `site.yml` (and so
   `ferrum-bastion deploy`) converges Edge control planes, then gateways and data planes, one host

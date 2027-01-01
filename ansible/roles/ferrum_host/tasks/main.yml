@@ -220,6 +220,7 @@
          (ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-edge.env',
          (ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-edge.secrets.env',
          (ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/.bastion-service-edge.json',
+         (ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/.bastion-service-edge.json.tmp',
          ferrum_edge_resources_path | default((ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/resources.yaml'),
          ferrum_edge_binary_path | default('/usr/local/bin/ferrum-edge'),
          ferrum_edge_download_dir | default('/var/cache/ferrum-bastion')]
@@ -227,12 +228,14 @@
        + (['/etc/systemd/system/ferrum-foundry.service',
            (ferrum_foundry_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-foundry.env',
            (ferrum_foundry_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-foundry.secrets.env',
-           (ferrum_foundry_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/.bastion-service-foundry.json']
+           (ferrum_foundry_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/.bastion-service-foundry.json',
+           (ferrum_foundry_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/.bastion-service-foundry.json.tmp']
           if ('foundry' in (ferrum_host_new_unrecorded_products | default([]))) else [])
        + (['/etc/systemd/system/ferrum-nexus.service',
            (ferrum_nexus_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-nexus.env',
            (ferrum_nexus_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-nexus.secrets.env',
-           (ferrum_nexus_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/.bastion-service-nexus.json']
+           (ferrum_nexus_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/.bastion-service-nexus.json',
+           (ferrum_nexus_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/.bastion-service-nexus.json.tmp']
           if ('nexus' in (ferrum_host_new_unrecorded_products | default([]))) else []) }}
   register: ferrum_host_unmanaged_product_files
   when:

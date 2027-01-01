@@ -75,6 +75,7 @@
       - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
       - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
       - "{{ ferrum_nexus_service_record }}"
+      - "{{ ferrum_nexus_service_record }}.tmp"
     ferrum_host_check_container_backed: true
     ferrum_host_check_runtime_bin: "{{ ferrum_nexus_runtime_bin }}"
     ferrum_host_check_container_name: "{{ ferrum_nexus_container_name }}"
@@ -326,6 +327,14 @@
     group: root
     mode: "0644"
   notify: Restart ferrum-nexus
+
+- name: Note what is installed before Nexus restarts
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_service_state.yml
+  vars:
+    ferrum_host_service: "{{ ferrum_nexus_service }}"
+    ferrum_host_state_mode: prepare
 
 # An earlier run may have ended after it installed something and before the restart (ferrum_host's
 # tasks/outdated_service.yml): nothing changes now, so the tasks above do not notify.

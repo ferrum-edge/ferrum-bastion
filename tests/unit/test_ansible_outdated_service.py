@@ -14,6 +14,7 @@ Run: python -m unittest discover -s tests/unit -p 'test_*.py'
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import functools
 import hashlib
 import io
@@ -25,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -65,7 +67,9 @@ class RunningService(unittest.TestCase):
         self.secrets = self.dir / "ferrum-edge.secrets.env"
         self.resources = self.dir / "resources.yaml"
         self.record = self.dir / ".bastion-service-edge.json"
+        self.lock = self.dir / "lock"
         self.start_files = [self.unit, self.env, self.secrets]
+        self.reload_files = [self.resources]
         self.files = [*self.start_files, self.resources]
         for path in self.files:
             self.write(path, "first")
@@ -115,15 +119,26 @@ class RunningService(unittest.TestCase):
     def run_script(self, mode: str, image: str = "") -> str:
         service = {
             "unit": "ferrum-edge.service", "record": str(self.record), "binary": "" if image else str(self.binary),
-            "image": image, "start_files": [*map(str, self.start_files), ""], "reload_files": [str(self.resources), ""],
+            "image": image, "start_files": [*map(str, self.start_files), ""], "reload_files": [*map(str, self.reload_files), ""],
         }
         show = "".join(f"{name}={value}\n" for name, value in self.show.items())
         out = io.StringIO()
+        real_open, locks = os.open, []
+
+        def open_here(path, *args, **kwargs):
+            if os.fspath(path) != f"/run/bastion-{service['unit']}.lock":
+                return real_open(path, *args, **kwargs)
+            locks.append(real_open(self.lock, *args, **kwargs))  # /run is root's
+            return locks[-1]
+
         with (
+            contextlib.ExitStack() as at_exit,
+            mock.patch.object(os, "open", open_here),
             mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout=show)),
             mock.patch.object(sys, "argv", ["-c", mode, json.dumps(service)]),
             contextlib.redirect_stdout(out),
         ):
+            at_exit.callback(lambda: [os.close(fd) for fd in locks])  # as at the end of the process
             try:
                 exec(script(), {"__name__": "__main__"})
             except SystemExit as end:
@@ -204,6 +219,14 @@ class WithoutARecord(RunningService):
         self.run_script("seed")
         self.assertFalse(self.record.exists())
 
+    def test_an_unloaded_unit_between_two_automatic_starts(self) -> None:
+        # There is no process, and systemd starts the next one with the unit that it has loaded.
+        self.show |= {"MainPID": 0, "InvocationID": "", "NeedDaemonReload": "yes"}
+        self.assertEqual(self.reasons(), ["systemd has not loaded its current unit and drop-ins"])
+        self.stop()
+        self.show["MainPID"] = self.process.pid  # it ends while the script runs
+        self.assertEqual(self.reasons(), ["systemd has not loaded its current unit and drop-ins"])
+
     def test_a_missed_reload(self) -> None:
         # Issue #171. The unit's state has changed since the last reload, or since the start.
         self.show["StateChangeTimestamp"] = stamp(self.started - 60)
@@ -260,6 +283,7 @@ class WithARecord(RunningService):
     def test_a_removed_and_an_added_file(self) -> None:
         self.secrets.unlink()
         self.assertEqual(self.reasons(), [f"{self.secrets} changed since it started"])
+        self.run_script("prepare")
         self.restart()
         self.run_script("commit")
         self.assertEqual(self.recorded()["files"][str(self.secrets)], "missing")
@@ -307,12 +331,77 @@ class WithARecord(RunningService):
     def test_commit_refuses_a_service_that_was_not_restarted_or_reloaded(self) -> None:
         for path in self.files:
             with self.subTest(path.name):
-                before = self.record.read_text(encoding="utf-8")
                 self.write(path, "second")
+                self.run_script("prepare")
+                before = self.record.read_text(encoding="utf-8")
                 with self.assertRaisesRegex(SystemExit, f"^ferrum-edge.service still runs with an earlier {path}. Deploy again.$"):
                     self.run_script("commit")
                 self.assertEqual(self.record.read_text(encoding="utf-8"), before)
                 self.write(path, "first")
+
+    def test_commit_refuses_a_file_that_changed_while_the_service_restarted_or_reloaded(self) -> None:
+        # Another run, or a person, replaced it after the service had read this run's.
+        for path, apply in ((self.env, self.restart), (self.resources, self.reload)):
+            with self.subTest(path.name):
+                self.write(path, "second")
+                self.run_script("prepare")
+                apply()
+                self.write(path, "third")
+                with self.assertRaisesRegex(
+                    SystemExit, f"^Changed while this run restarted or reloaded ferrum-edge.service: {path}. Deploy again.$"
+                ):
+                    self.run_script("commit")
+                # It was changed back already: the service can have read the other version.
+                self.write(path, "second", age=60)
+                with self.assertRaisesRegex(SystemExit, "^Changed while this run "):
+                    self.run_script("commit")
+                # The next run, and verify.yml, still find it, also if somebody puts the first version back.
+                for text in ("third", "first"):
+                    self.write(path, text)
+                    found = self.check()
+                    self.assertIn(str(path), " ".join(found["restart"] + found["reload"]))
+                self.run_script("prepare")
+                apply()
+                self.run_script("commit")
+                self.assertCurrent()
+
+    def test_a_first_start_records_what_was_prepared(self) -> None:
+        self.record.unlink()
+        running = self.show
+        self.show = {"MainPID": 0, "InvocationID": "", "NeedDaemonReload": "no"}
+        self.run_script("seed")
+        self.assertFalse(self.record.exists())
+        self.run_script("prepare")
+        self.assertEqual(self.recorded()["files"], {})
+        self.show = running
+        self.run_script("commit")
+        self.assertEqual(set(self.recorded()["files"]), set(map(str, self.files)))
+        self.assertCurrent()
+
+    def test_another_mode_does_not_forget_the_document(self) -> None:
+        # A file mode run ends before the reload, and a run in database mode ends after its first step.
+        self.write(self.resources, "second")
+        self.reload_files = []
+        self.run_script("seed")
+        self.assertCurrent()
+        self.reload_files = [self.resources]
+        self.run_script("seed")
+        self.assertEqual(self.reload_reasons(), [f"{self.resources} changed since its last start or reload"])
+        # Once Edge runs in database mode, the document is no longer recorded.
+        self.reload_files = []
+        self.run_script("prepare")
+        self.restart()
+        self.run_script("commit")
+        self.assertEqual(set(self.recorded()["files"]), set(map(str, self.start_files)))
+
+    def test_a_document_of_another_mode_that_a_reload_by_hand_replaced(self) -> None:
+        self.write(self.resources, "second")
+        self.reload()
+        self.reload_files = []
+        self.run_script("seed")
+        self.write(self.resources, "first")
+        self.reload_files = [self.resources]
+        self.assertEqual(self.reload_reasons(), [f"{self.resources} may have changed since its last start or reload"])
 
     def test_commit_refuses_a_service_that_does_not_run(self) -> None:
         self.stop()
@@ -322,9 +411,10 @@ class WithARecord(RunningService):
                 self.run_script("commit")
 
     def test_commit_does_not_rewrite_an_unchanged_record(self) -> None:
+        self.run_script("prepare")
         before = self.record.stat()
-        self.run_script("commit")
-        self.run_script("seed")
+        for mode in ("commit", "seed", "prepare", "commit"):
+            self.run_script(mode)
         self.assertEqual((self.record.stat().st_ino, self.record.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
 
 
@@ -332,7 +422,7 @@ class RecordFile(RunningService):
     def test_only_root_can_read_it_and_it_gives_no_secret_away(self) -> None:
         old = os.umask(0)
         self.addCleanup(os.umask, old)
-        printed = "".join(self.run_script(mode) for mode in ("seed", "check", "commit"))
+        printed = "".join(self.run_script(mode) for mode in ("seed", "prepare", "check", "commit"))
         self.write(self.secrets, "second")
         printed += self.run_script("check")
         found = self.record.lstat()
@@ -340,8 +430,9 @@ class RecordFile(RunningService):
         content = self.recorded()
         self.assertEqual(
             set(content),
-            {"version", "unit", "invocationId", "mainPid", "stateChange", "hmacKey", "files"},
+            {"version", "unit", "invocationId", "mainPid", "stateChange", "hmacKey", "files", "prepared"},
         )
+        self.assertEqual(set(content["prepared"]), {"invocationId", "mainPid", "stateChange", "files", "times"})
         self.assertRegex(content["hmacKey"], "^[0-9a-f]{64}$")
         plain = {hashlib.sha256(path.read_bytes()).hexdigest() for path in self.files}
         for path in self.files:
@@ -372,7 +463,7 @@ class RecordFile(RunningService):
             "readable by a group": readable,
         }.items():
             put()
-            for mode in ("seed", "check", "commit"):
+            for mode in ("seed", "prepare", "check", "commit"):
                 with self.subTest(name, mode=mode), self.assertRaisesRegex(SystemExit, f"^Refusing {self.record}: "):
                     self.run_script(mode)
             self.record.rmdir() if name == "directory" else self.record.unlink()
@@ -390,10 +481,30 @@ class RecordFile(RunningService):
             self.assertFalse(os.path.lexists(temporary))
         self.assertEqual(other.read_text(encoding="utf-8"), "kept")
 
+    def test_two_writers_take_turns_and_reading_does_not_wait(self) -> None:
+        other = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, other)
+        fcntl.flock(other, fcntl.LOCK_EX)
+        reader = threading.Thread(target=self.run_script, args=("check",), daemon=True)
+        reader.start()
+        reader.join(30)
+        self.assertFalse(reader.is_alive())
+        writer = threading.Thread(target=self.run_script, args=("seed",), daemon=True)
+        writer.start()
+        writer.join(0.5)
+        self.assertTrue(writer.is_alive())
+        self.assertEqual([p.name for p in self.dir.glob(f"{self.record.name}*")], [])
+        fcntl.flock(other, fcntl.LOCK_UN)
+        writer.join(60)
+        self.assertEqual(stat.S_IMODE(self.lock.stat().st_mode), 0o600)
+        self.assertCurrent()
+        self.assertTrue(self.record.exists())
+
     def test_content_of_another_version_counts_as_no_record(self) -> None:
         self.run_script("seed")
         good = self.recorded()
-        for bad in ("", "[]", "{}", json.dumps(good | {"version": 2}), json.dumps(good | {"hmacKey": "00"}), json.dumps(good | {"files": 1})):
+        for bad in ("", "[]", "{}", json.dumps(good | {"version": 2}), json.dumps(good | {"hmacKey": "00"}), json.dumps(good | {"files": 1}),
+                    json.dumps(good | {"prepared": None})):
             with self.subTest(bad[:20]):
                 self.record.write_text(bad, encoding="utf-8")
                 self.assertCurrent()
@@ -402,61 +513,156 @@ class RecordFile(RunningService):
                 self.assertCurrent()
 
 
-class Interruptions(RunningService):
+class SimulatedRuns(RunningService):
+    """The steps of a product role that change one file, without the notification of its task. Every file
+    keeps an old time, so that only the record shows what the process has read."""
+
+    STEPS = ("seed", "write", "prepare", "check", "apply", "commit")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch.object(os, "fsync"))  # thousands of records
+
+    def restart(self) -> None:
+        if not self.process:
+            super().restart()
+        self.show["InvocationID"] = os.urandom(16).hex()
+        self.state_changed()
+        self.read = {path: self.content(path) for path in self.files}
+
+    def step(self, run: dict, name: str) -> None:
+        if name == "write":
+            self.write(run["path"], run["text"])
+        elif name == "check":
+            found = self.check()
+            run["action"] = "restart" if found["restart"] else "reload" if found["reload"] else None
+        elif name == "apply":
+            if run["action"]:
+                getattr(self, run["action"])()
+        else:
+            self.run_script(name)
+
+    def deploy(self, path: Path, text: str, last: str = "commit") -> str | None:
+        """One run up to this step. What it did with the service."""
+        run = {"path": path, "text": text, "action": None}
+        for name in self.STEPS[:self.STEPS.index(last) + 1]:
+            self.step(run, name)
+        return run["action"] if last in ("apply", "commit") else None
+
+    def assertNoticed(self, path: Path) -> None:
+        if self.read[path] != self.content(path):
+            found = self.check()
+            self.assertIn(str(path), " ".join(found["restart"] + found["reload"]))
+
+
+class Interruptions(SimulatedRuns):
     """A run can end after any step. What the process has not read must never go unnoticed, and the next
-    run restarts or reloads the service at most once. Every file keeps an old time."""
+    run does what is needed, and at most one restart or reload that was not."""
 
-    STEPS = ("seed", "write", "apply", "commit")
+    def begin(self, path: Path) -> None:
+        self.record.unlink(missing_ok=True)
+        self.write(path, "first")
+        self.restart()
+        self.assertIsNone(self.deploy(path, "first"))  # the first record restarts nothing
+        self.committed, self.unsure = self.content(path), False
 
-    def deploy(self, path: Path, text: str, last: str = "commit") -> list[str]:
-        """The steps of a product role that change one file, without the notification of its task."""
-        done = []
-        for step in self.STEPS:
-            if step == "write":
-                self.write(path, text)
-            elif step == "apply":
-                found = self.check()
-                if found["restart"]:
-                    self.restart()
-                    done.append("restart")
-                elif found["reload"]:
-                    self.reload()
-                    done.append("reload")
-            else:
-                self.run_script(step)
-            if step == last:
-                break
-        return done
+    def has_read(self, path: Path) -> None:
+        """The process has read the file. Another version than the last complete run's is not recorded yet."""
+        self.unsure = self.unsure or self.content(path) != self.committed
 
-    def assertNoticed(self) -> None:
+    def cut_off(self, path: Path, text: str, last: str) -> None:
+        if self.deploy(path, text, last=last):
+            self.has_read(path)
+        if last == "commit":
+            self.committed, self.unsure = self.content(path), False
+        self.assertNoticed(path)
+
+    def test_after_one_run_that_ended_early(self) -> None:
         for path in self.files:
-            if self.read[path] != self.content(path):
-                found = self.check()
-                self.assertIn(str(path), " ".join(found["restart"] + found["reload"]))
-
-    def test_no_state_goes_unnoticed(self) -> None:
-        nothing = lambda: None  # noqa: E731
-        for path in self.files:
-            for first, between, text, second in itertools.product(
-                self.STEPS, (nothing, self.restart), ("second", "first"), self.STEPS
+            act = "reload" if path == self.resources else "restart"
+            # After each step of a run that installs "second": what the next run does to install it again,
+            # and what it does to go back to "first".
+            for last, again, back in (
+                ("seed", act, None),
+                ("write", act, None),
+                ("prepare", act, None),
+                ("check", act, None),
+                ("apply", act, act),  # again: not needed, but the run did not record that it restarted
+                ("commit", None, act),
             ):
-                # Deploy "second" up to one step; maybe the service restarts by itself; then deploy the same
-                # again, or go back to "first", up to another step; then deploy that to the end.
-                with self.subTest(path.name, first=first, restarted=between is self.restart, then=text, second=second):
-                    self.record.unlink(missing_ok=True)
-                    self.write(path, "first")
+                for text, expected in (("second", again), ("first", back)):
+                    with self.subTest(path.name, last=last, then=text):
+                        self.begin(path)
+                        self.cut_off(path, "second", last)
+                        self.assertEqual([self.deploy(path, text), self.deploy(path, text)], [expected, None])
+                        self.assertCurrent()
+
+    def test_after_two_runs_that_ended_early(self) -> None:
+        for path, first, crash, text, second in itertools.product(
+            self.files, self.STEPS, (False, True), ("second", "first"), self.STEPS
+        ):
+            with self.subTest(path.name, first=first, started_by_itself=crash, then=text, second=second):
+                self.begin(path)
+                self.cut_off(path, "second", first)
+                if crash:
                     self.restart()
-                    self.assertEqual(self.deploy(path, "first"), [])  # the first record restarts nothing
-                    self.deploy(path, "second", last=first)
-                    self.assertNoticed()
-                    between()
-                    self.assertNoticed()
-                    self.deploy(path, text, last=second)
-                    self.assertNoticed()
-                    self.assertLessEqual(len(self.deploy(path, text)), 1)
-                    self.assertEqual(self.read, {p: self.content(p) for p in self.files})
-                    self.assertEqual(self.deploy(path, text), [])
-                    self.assertCurrent()
+                    self.has_read(path)
+                    self.assertNoticed(path)
+                self.cut_off(path, text, second)
+                needed = self.read[path] != f"KEY={SECRET}-{text}\n"
+                act = "reload" if path == self.resources else "restart"
+                expected = act if needed or self.unsure else None
+                self.assertEqual([self.deploy(path, text), self.deploy(path, text)], [expected, None])
+                self.assertEqual(self.read[path], self.content(path))
+                self.assertCurrent()
+
+
+class TwoRunsAtOnce(SimulatedRuns):
+    """Nothing keeps two runs off one host: the CLI's lock is on the operator's machine."""
+
+    def snapshot(self):
+        return (
+            {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (*self.files, self.record) if p.exists()},
+            dict(self.show), dict(self.read),
+        )
+
+    def restore(self, snapshot) -> None:
+        for path, (content, at) in snapshot[0].items():
+            path.write_bytes(content)
+            os.utime(path, ns=(at, at))
+        self.show, self.read = dict(snapshot[1]), dict(snapshot[2])
+
+    def explore(self, path: Path, runs: list[dict], done: list[str]) -> None:
+        """Every order of the remaining steps, and an end after each of them."""
+        self.states += 1
+        with self.subTest(path.name, steps=" ".join(done)):
+            self.assertNoticed(path)
+        before = self.snapshot()
+        for i, run in enumerate(runs):
+            if not run["left"]:
+                continue
+            name, *left = run["left"]
+            now = dict(run, left=left)
+            try:
+                self.step(now, name)
+            except SystemExit:
+                now["left"] = []  # the commit refused, and the run failed
+            self.explore(path, [*runs[:i], now, *runs[i + 1:]], [*done, f"{run['name']}:{name}"])
+            self.restore(before)
+
+    def test_what_edge_has_not_read_is_noticed_in_every_order(self) -> None:
+        for path in (self.env, self.resources):
+            for text in ("first", "third"):
+                self.record.unlink(missing_ok=True)
+                self.write(path, "first")
+                self.restart()
+                self.deploy(path, "first")
+                self.states = 0
+                self.explore(path, [
+                    {"name": "one", "path": path, "text": "second", "action": None, "left": self.STEPS},
+                    {"name": "two", "path": path, "text": text, "action": None, "left": self.STEPS},
+                ], [])
+                self.assertGreater(self.states, 1000)
 
 
 class RolesUseTheCheck(unittest.TestCase):
@@ -505,8 +711,11 @@ class RolesUseTheCheck(unittest.TestCase):
                 role = ROLES / f"ferrum_{product}" / "tasks"
                 main = load(role / "main.yml")
                 [flush] = [i for i, t in enumerate(main) if t.get("ansible.builtin.meta") == "flush_handlers"]
-                [seed, check, commit] = self.included(product, "main.yml")
+                [_, prepare, check, _] = self.included(product, "main.yml")
+                self.assertEqual(prepare[1:], ("record_service_state.yml", "prepare"))
                 self.assertEqual(check[1:], ("outdated_service.yml", None))
+                # Nothing else notifies or writes between the note and the handlers.
+                self.assertEqual([i for i in range(prepare[0], flush) if "notify" not in main[i]], [prepare[0], check[0]])
                 expected = {"ferrum_host_outdated_reasons | length > 0": f"Restart ferrum-{product}"}
                 if product == "edge":
                     expected["ferrum_host_outdated_reload_reasons | length > 0"] = "Reload ferrum-edge"
@@ -528,7 +737,7 @@ class RolesUseTheCheck(unittest.TestCase):
         for product in self.PRODUCTS:
             with self.subTest(product):
                 main = load(ROLES / f"ferrum_{product}" / "tasks" / "main.yml")
-                [seed, _, commit] = self.included(product, "main.yml")
+                [seed, prepare, _, commit] = self.included(product, "main.yml")
                 self.assertEqual(seed[1:], ("record_service_state.yml", "seed"))
                 self.assertEqual(commit[1:], ("record_service_state.yml", "commit"))
                 writes = [
@@ -537,6 +746,7 @@ class RolesUseTheCheck(unittest.TestCase):
                     or t.get("ansible.builtin.include_tasks") in ("binary.yml", "container.yml")
                 ]
                 self.assertLess(seed[0], min(writes))
+                self.assertGreater(prepare[0], max(writes))
                 refusals = [i for i, t in enumerate(main) if "ansible.builtin.assert" in t or "ansible.builtin.fail" in t]
                 self.assertGreater(seed[0], max(refusals))
                 self.assertEqual(commit[0], len(main) - 1)
@@ -567,6 +777,7 @@ class RolesUseTheCheck(unittest.TestCase):
                     if "ferrum_host_check_files" in t.get("vars", {})
                 ]
                 self.assertIn(variable, known)
+                self.assertIn(f"{variable}.tmp", known)
                 # Every list that names the secret settings file by its path names the record too.
                 host = ROLES / "ferrum_host" / "tasks"
                 for file in ("main.yml", "verify_remove.yml"):
@@ -574,6 +785,7 @@ class RolesUseTheCheck(unittest.TestCase):
                     self.assertEqual(len(loops), 0 if (product, file) == ("foundry", "verify_remove.yml") else 1, file)
                     for loop in loops:
                         self.assertIn(f"'{name}'", loop)
+                        self.assertIn(f"'{name}.tmp'", loop)
 
 
 if __name__ == "__main__":

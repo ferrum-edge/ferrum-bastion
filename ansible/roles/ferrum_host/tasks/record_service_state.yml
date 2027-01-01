@@ -8,7 +8,13 @@
 # was not there, or null when it is not certain which version the process has read: that counts as
 # outdated. So a run that ends anywhere costs at most one restart or reload too many, and never leaves
 # an old process unnoticed. Without a record of this process the time of a file decides.
+# The record also keeps, as "prepared", what the last run had installed when it was about to restart or
+# reload. Only that can be recorded as read afterwards: another run or a person may change a file
+# while the service starts.
 # Nothing secret leaves the script: it prints only reasons with paths.
+# Two runs on one host (the CLI's lock is on the operator's machine) write in turns. Their empty lock
+# file in /run is for root only and stays until the next boot. A lock on the directory of the record
+# needs no file, but every user can take that one and so block a deployment.
 # Inputs:
 #   ferrum_host_service: what the product's role says about its service (its vars/main.yml):
 #     unit: systemd unit name (e.g., 'ferrum-edge.service')
@@ -19,10 +25,13 @@
 #     image: the image its main process, `docker run` or `podman run`, must name, or ''
 #   ferrum_host_state_mode:
 #     seed: before the role changes a file. Binds the record to the running process, or writes the
-#           first one. Keeps the digest of a file that is already another one than the process read.
+#           first one. Keeps the digest of a file that is already another one than the process read,
+#           also of a file that this mode or install method does not use.
+#     prepare: after the last change and before the check and the handlers. Notes what is installed.
 #     check: read-only, for outdated_service.yml. Prints why the service needs a restart or a reload.
-#     commit: after the restart or reload, the start and the health gate. Records the installed files.
-#             Fails when the service does not run, or still runs with an earlier file.
+#     commit: after the restart or reload, the start and the health gate. Records what 'prepare' noted.
+#             Fails when the service does not run, still runs with an earlier file, or a file is no
+#             longer the one that 'prepare' noted.
 - name: "Look at what the running service was started with: {{ ferrum_host_state_mode }}"
   ansible.builtin.command:
     argv:
@@ -30,11 +39,15 @@
       - -I
       - -c
       - |
-        import contextlib, datetime, filecmp, hashlib, hmac, json, os, stat, subprocess, sys, time
+        import contextlib, datetime, fcntl, filecmp, hashlib, hmac, json, os, stat, subprocess, sys, time
         mode, service = sys.argv[1], json.loads(sys.argv[2])
         unit, record_path = service["unit"], service["record"]
         start_files = [p for p in service["start_files"] if p]
         reload_files = [p for p in service["reload_files"] if p]
+        current_files = start_files + reload_files
+        if mode != "check":
+            # Until this process ends. Taken before anything is read, so that no older state is written later.
+            fcntl.flock(os.open(f"/run/bastion-{unit}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), fcntl.LOCK_EX)
         show = subprocess.run(
             ["systemctl", "show", unit, "--property=MainPID,InvocationID,NeedDaemonReload,"
              "ExecMainStartTimestamp,StateChangeTimestamp,StateChangeTimestampMonotonic"],
@@ -47,7 +60,8 @@
         state = dict(line.split("=", 1) for line in show.stdout.splitlines() if "=" in line)
         pid = int(state.get("MainPID") or 0)
         unit_changed = state.get("NeedDaemonReload") == "yes"
-        restart = []
+        unit_reason = "systemd has not loaded its current unit and drop-ins"
+        restart, ticks = [], 0
         try:
             if pid:
                 with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
@@ -65,11 +79,13 @@
                         restart.append(f"it runs another image than {image}")
         except (FileNotFoundError, ProcessLookupError):
             pid = 0  # It ended meanwhile.
-        if not pid:
+        if not pid and mode != "prepare":
             if mode == "commit":
                 sys.exit(f"{unit} does not run.")
-            # What starts next is read from the installed files.
-            print(json.dumps({"restart": [], "reload": []}) if mode == "check" else "")
+            if mode == "check":
+                # What starts next reads the installed files, but with the unit that systemd has loaded:
+                # between two automatic starts that can still be the earlier one.
+                print(json.dumps({"restart": [unit_reason] if unit_changed else [], "reload": []}))
             sys.exit(0)
 
 
@@ -103,7 +119,8 @@
             with os.fdopen(fd, encoding="utf-8") as fh:
                 try:
                     content = json.load(fh)
-                    if content["version"] == 1 and len(bytes.fromhex(content["hmacKey"])) == 32 and dict(content["files"]):
+                    dict(content["files"]), dict(content["prepared"]["files"]), dict(content["prepared"]["times"])
+                    if content["version"] == 1 and len(bytes.fromhex(content["hmacKey"])) == 32:
                         return content
                 except (ValueError, KeyError, TypeError):
                     pass
@@ -112,12 +129,23 @@
 
         record = read_record()
         files = record.get("files", {})
+        prepared = record.get("prepared", {"files": {}, "times": {}})
         key = bytes.fromhex(record["hmacKey"]) if record else os.urandom(32)
-        invocation, change = state.get("InvocationID", ""), state.get("StateChangeTimestampMonotonic", "")
-        same_process = bool(invocation) and (record.get("invocationId"), record.get("mainPid")) == (invocation, pid)
-        same_load = same_process and record.get("stateChange") == change
-        # Each file, whether the record is about the process that read it last, and when that was.
-        reads = {p: (same_load, loaded) for p in reload_files}
+        # The running process and its last change of state, which a reload is.
+        load = {"invocationId": state.get("InvocationID", ""), "mainPid": pid,
+                "stateChange": state.get("StateChangeTimestampMonotonic", "")}
+
+
+        def unchanged_since(noted, *names):
+            return all(noted.get(name) == load[name] for name in ("invocationId", "mainPid", *names))
+
+
+        # Each file, whether the record is about the process that read it last, and when that was. A file
+        # that only another mode or install method uses may be of either kind: the stricter of both.
+        same_process = bool(load["invocationId"]) and unchanged_since(record)
+        same_load = same_process and unchanged_since(record, "stateChange")
+        reads = {p: (same_load, started) for p in files}
+        reads.update({p: (same_load, loaded) for p in reload_files})
         reads.update({p: (same_process, started) for p in start_files})
 
 
@@ -131,8 +159,12 @@
             return mac.hexdigest()
 
 
+        def written(path):
+            return os.stat(path).st_mtime_ns if os.path.isfile(path) else 0
+
+
         def written_after(path):
-            return os.path.isfile(path) and os.stat(path).st_mtime > reads[path][1]
+            return written(path) > reads[path][1] * 1e9
 
 
         def is_changed_unit(path):
@@ -145,24 +177,26 @@
                 return None
             if reads[path][0] and path in files:
                 return files[path]
-            # A process that the record does not know: the record and the file's time must both agree.
+            # A process that the record does not know: what it was before, what a run that did not end
+            # had installed and the file's time must all agree.
             now = digest(path)
-            return now if files.get(path, now) == now and not written_after(path) else None
+            known = {files.get(path, now), prepared["files"].get(path, now)}
+            return now if known == {now} and not written_after(path) else None
 
 
         def reasons(paths, event):
             for path in paths:
                 was = read_by_process(path)
                 if is_changed_unit(path):
-                    yield "systemd has not loaded its current unit and drop-ins"
+                    yield unit_reason
                 elif was != digest(path):
                     how = "was written after" if written_after(path) else "may have changed since" if was is None else "changed since"
                     yield f"{path} {how} {event}"
 
 
-        def write_record(new_files):
-            new = {"version": 1, "unit": unit, "invocationId": invocation, "mainPid": pid, "stateChange": change,
-                   "hmacKey": key.hex(), "files": new_files}
+        def write_record(**changes):
+            first = {"version": 1, "unit": unit, "hmacKey": key.hex(), "files": {}, "prepared": prepared}
+            new = {**first, **record, **changes}
             if new == record:
                 return
             temporary = f"{record_path}.tmp"
@@ -187,14 +221,28 @@
             # A restart loads these files too.
             reload = [] if restart else list(reasons(reload_files, "its last start or reload"))
             print(json.dumps({"restart": restart, "reload": reload}))
-        elif mode == "seed":
-            write_record({p: read_by_process(p) for p in reads})
+        elif mode in ("seed", "prepare"):
+            # 'prepare' too: another run's note, which it replaces, can be all that shows what the process read.
+            changes = {**load, "files": {p: read_by_process(p) for p in reads}} if pid else {}
+            if mode == "prepare":
+                changes["prepared"] = {**load, "files": {p: digest(p) for p in current_files},
+                                       "times": {p: written(p) for p in current_files}}
+            write_record(**changes)
         elif mode == "commit":
-            installed = {p: digest(p) for p in reads}
-            earlier = [p for p in reads if is_changed_unit(p) or (reads[p][0] and files.get(p, installed[p]) != installed[p])]
+            installed = {p: digest(p) for p in current_files}
+            # By time too: it can be changed back already, after the process has read the other version.
+            changed = [p for p in current_files
+                       if (prepared["files"].get(p), prepared["times"].get(p)) != (installed[p], written(p))]
+            if changed:
+                sys.exit(f"Changed while this run restarted or reloaded {unit}: {', '.join(changed)}. Deploy again.")
+            # A file that the process has not read since 'prepare' must be the one it had read before.
+            kept = dict.fromkeys(reload_files, unchanged_since(prepared, "stateChange"))
+            kept.update(dict.fromkeys(start_files, unchanged_since(prepared)))
+            earlier = [p for p in current_files
+                       if is_changed_unit(p) or (kept[p] and read_by_process(p) != installed[p])]
             if earlier:
                 sys.exit(f"{unit} still runs with an earlier {', '.join(earlier)}. Deploy again.")
-            write_record(installed)
+            write_record(**load, files=installed)
         else:
             sys.exit(f"Unknown mode {mode}")
       - "{{ ferrum_host_state_mode }}"
