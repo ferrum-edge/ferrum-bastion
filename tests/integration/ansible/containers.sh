@@ -12,7 +12,7 @@
 # site.yml restarts it, verify.yml passes. Last, remove.yml.
 #
 # Needs: Ubuntu with systemd, passwordless sudo, Docker with buildx, curl, git, python3 and
-# ansible-core >= 2.17. Network: Docker Hub, and GitHub for the Nexus build (Nexus publishes no image).
+# ansible-core >= 2.17.5. Network: Docker Hub, and GitHub for the Nexus build (Nexus publishes no image).
 # Scratch and evidence (RESULTS.md and redacted logs): tests/integration/ansible/.work/containers/.
 set -euo pipefail
 
@@ -70,6 +70,7 @@ done
 rm -rf -- "$work"
 mkdir -p "$evidence" "$work/group_vars/all" "$work/units"
 results=()
+fixtures=() # ids of the containers this run created
 status=FAIL
 record() { results+=("| $1 | $2 | $3 |"); log "$2: $1 ($3 s)"; }
 
@@ -99,7 +100,7 @@ finish() {
       redact "$work/journal-$product.log" "$evidence/journal-$product.log"
     done
   fi
-  docker rm -f -v "$registry" "$database" >/dev/null 2>&1
+  [[ ${#fixtures[@]} -eq 0 ]] || docker rm -f -v "${fixtures[@]}" >/dev/null 2>&1
   {
     printf '# Ansible roles with container services: results\n\n'
     printf 'Overall: **%s** (%s)\n\n' "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -135,17 +136,25 @@ export BASTION_SECRET_EDGE_ADMIN_JWT BASTION_SECRET_EDGE_DB_URL BASTION_SECRET_F
 
 # --- fixtures and images ----------------------------------------------------------------------
 t0=$(now)
-docker run --quiet --detach --name "$registry" --publish "$registry_address:5000" "$registry_image" >/dev/null
-POSTGRES_PASSWORD="$BASTION_SECRET_IT_DATABASE_PASSWORD" docker run --quiet --detach --name "$database" \
+# start_fixture <docker create arguments>: `create` prints the id also when the start then fails.
+start_fixture() {
+  local id
+  id=$(docker create --quiet "$@")
+  fixtures+=("$id")
+  docker start "$id" >/dev/null
+}
+start_fixture --name "$registry" --publish "$registry_address:5000" "$registry_image"
+postgres_image=$(suite_third_party_image "$repo" postgres)
+POSTGRES_PASSWORD="$BASTION_SECRET_IT_DATABASE_PASSWORD" start_fixture --name "$database" \
   --publish 127.0.0.1:5432:5432 --env POSTGRES_PASSWORD --env POSTGRES_USER=ferrum --env POSTGRES_DB=ferrum \
-  "$(suite_third_party_image "$repo" postgres)" >/dev/null
+  "$postgres_image"
 # Over TCP: while the image creates the database, the server listens on its socket only.
 for _ in $(seq 1 60); do
   if docker exec "$database" pg_isready --quiet --host 127.0.0.1 --username ferrum \
-    && curl --silent --fail --output /dev/null "http://$registry_address/v2/"; then fixtures=ready; break; fi
+    && curl --silent --fail --output /dev/null "http://$registry_address/v2/"; then fixtures_ready=true; break; fi
   sleep 1
 done
-[[ "${fixtures:-}" == ready ]] || die "the registry or the database did not start"
+[[ "${fixtures_ready:-}" == true ]] || die "the registry or the database did not start"
 record "Fixtures: a registry, and PostgreSQL for Edge, on loopback" pass "$(elapsed "$t0" "$(now)")"
 
 t0=$(now)
@@ -268,8 +277,20 @@ restarted() { # restarted <log name> <product>: a new process and a new containe
   [[ -n "$(container_id "$2")" && "$(container_id "$2")" != "${container_before[$2]}" ]] || die "$1: $2 has no new container"
 }
 others() { local product; for product in "${products[@]}"; do [[ "$product" == "$1" ]] || printf '%s\n' "$product"; done; }
-installed_files() { # checksums of what the role installs for a product; holds secrets, so never printed
-  sudo sha256sum "/etc/systemd/system/ferrum-$1.service" "/etc/ferrum/ferrum-$1.env" "/etc/ferrum/ferrum-$1.secrets.env"
+# What the role installs for a product: content, inode and time, so that the same content written again shows
+# up too. Checksums of secrets, so never printed.
+installed_files() {
+  local files=("/etc/systemd/system/ferrum-$1.service" "/etc/ferrum/ferrum-$1.env" "/etc/ferrum/ferrum-$1.secrets.env")
+  sudo sha256sum "${files[@]}" && sudo stat -c '%n %i %Y %Z' "${files[@]}"
+}
+# reported <log name> <text>: the play printed it. Ansible wraps a long message over several lines.
+reported() { tr -s '[:space:]' ' ' <"$work/$1.log" | grep -F -- "$2" >/dev/null; }
+# outdated <log name> <product> <settings|image>: the play said that this service is outdated, and why.
+outdated() {
+  local reason="/etc/ferrum/ferrum-$2.env "
+  [[ "$3" == settings ]] || reason="it runs another image than ${image[$2]}"
+  reported "$1" "ferrum-$2.service is outdated: " || die "$1: it did not say that $2 is outdated"
+  reported "$1" "$reason" || die "$1: it did not name the outdated $3 of $2"
 }
 nexus_reaches_edge() {
   for _ in $(seq 1 60); do
@@ -290,32 +311,33 @@ cut_off() {
   printf '[Unit]\nRefuseManualStop=yes\n' | sudo tee "$dropin/bastion-it.conf" >/dev/null
   snapshot
   play "$2" fail site.yml
-  # Ansible wraps a long message over several lines.
-  tr -s '[:space:]' ' ' <"$work/$2.log" | grep -F "Operation refused, unit ferrum-$1.service" >/dev/null \
-    || die "$2: site.yml did not end at the restart of $1"
+  reported "$2" "Operation refused, unit ferrum-$1.service" || die "$2: site.yml did not end at the restart of $1"
   kept "$2" "${products[@]}"
   sudo rm -r "$dropin"
   sudo systemctl daemon-reload
 }
-# refused <product> <log name>: verify.yml fails on this product, and changes nothing.
+# refused <product> <log name> <settings|image>: verify.yml fails on this product for this reason, and changes
+# nothing.
 refused() {
   wait_healthy "$1"
   snapshot
   play "$2" fail verify.yml
   [[ "$(last_play "$2")" == "${verify_play[$1]}" ]] || die "$2: verify.yml failed in '$(last_play "$2")', not on $1"
+  outdated "$2" "$1" "$3"
   [[ "$play_changed" == 0 ]] || die "$2: verify.yml changed=$play_changed"
   kept "$2" "${products[@]}"
 }
-# repaired <product> <log name>: the next site.yml has no file to install, and still restarts this
-# product and no other. Then verify.yml passes.
+# repaired <product> <log name> <settings|image>: the next site.yml has no file to install, and still restarts
+# this product, for this reason, and no other. Then verify.yml passes.
 repaired() {
   local files other
   mapfile -t other < <(others "$1")
   files=$(installed_files "$1")
   snapshot
   play "$2" pass site.yml
+  outdated "$2" "$1" "$3"
   [[ "$play_changed" != 0 ]] || die "$2: site.yml reported changed=0"
-  [[ "$(installed_files "$1")" == "$files" ]] || die "$2: site.yml changed the installed files of $1"
+  [[ "$(installed_files "$1")" == "$files" ]] || die "$2: site.yml wrote the installed files of $1"
   restarted "$2" "$1"
   kept "$2" "${other[@]}"
   runs "$1" "${image[$1]}" "${value[$1]}"
@@ -359,8 +381,8 @@ for product in "${products[@]}"; do
   sudo grep -qxF "${setting[$product]}=\"${value[$product]}\"" "/etc/ferrum/ferrum-$product.env" \
     || die "$product: the new setting is not installed"
   runs "$product" "${image[$product]}" "${first_value[$product]}"
-  refused "$product" "$product-settings-verify"
-  repaired "$product" "$product-settings-site"
+  refused "$product" "$product-settings-verify" settings
+  repaired "$product" "$product-settings-site" settings
   record "$product left on earlier settings: refused by verify.yml, restarted by site.yml, then accepted by verify.yml" \
     pass "$(elapsed "$t0" "$(now)")"
 done
@@ -393,7 +415,7 @@ for product in "${products[@]}"; do
   cut_off "$product" "$product-image-cut-off"
   sudo grep -qF "${pinned[$product]}" "$unit" || die "$product: the unit does not name the pinned image"
   runs "$product" "${earlier[$product]}" "${value[$product]}"
-  refused "$product" "$product-image-verify"
+  refused "$product" "$product-image-verify" image
   # The container ends by itself while systemd still has the earlier unit loaded, and systemd starts the
   # earlier image again. The process is now newer than every installed file.
   sudo cp -p "$unit" "$work/units/installed"
@@ -409,8 +431,8 @@ for product in "${products[@]}"; do
   wait_healthy "$product"
   restarted "$product-image-restart" "$product"
   runs "$product" "${earlier[$product]}" "${value[$product]}"
-  refused "$product" "$product-image-verify-restarted"
-  repaired "$product" "$product-image-site"
+  refused "$product" "$product-image-verify-restarted" image
+  repaired "$product" "$product-image-site" image
   record "$product left on an earlier image, also started again by systemd: refused by verify.yml, restarted by site.yml, then accepted by verify.yml" \
     pass "$(elapsed "$t0" "$(now)")"
 done
@@ -426,7 +448,8 @@ play remove pass remove.yml -e bastion_remove_confirm=containers -e bastion_remo
 for product in "${products[@]}"; do
   [[ "$(systemctl show --property=LoadState --value "ferrum-$product.service")" == not-found ]] || die "remove.yml left ferrum-$product.service"
   [[ "$(unit_pid "$product")" == 0 ]] || die "ferrum-$product.service still has a process"
-  [[ -z "$(docker ps --all --quiet --filter "name=^/ferrum-$product\$")" ]] || die "remove.yml left the container ferrum-$product"
+  left=$(docker ps --all --quiet --filter "name=^/ferrum-$product\$")
+  [[ -z "$left" ]] || die "remove.yml left the container ferrum-$product"
   if curl --silent --max-time 5 --output /dev/null "${health[$product]}"; then die "$product still answers after remove.yml"; fi
 done
 for path in /etc/ferrum/bastion.json /etc/ferrum/ferrum-{edge,foundry,nexus}{,.secrets}.env /var/lib/ferrum /var/lib/ferrum-nexus; do

@@ -159,14 +159,15 @@ runner: it keeps its own Docker (`ferrum_container_runtime_install: false`) and 
    Edge. `verify.yml` and a second `site.yml`: `changed=0`.
 2. For each product, **earlier settings**: the inventory gets another value of one setting, and a `site.yml`
    ends between the installation and the restart (systemd refuses the restart). The new value is in the env
-   file, and the same process and container go on with the old one. `verify.yml` must fail on this product.
-   The next `site.yml` must restart it, with no installed file changed and the other two services left alone,
-   and `verify.yml` must pass again.
+   file, and the same process and container go on with the old one. `verify.yml` must fail on this product and
+   name the env file. The next `site.yml` must restart it for the same reason, with no installed file written
+   and the other two services left alone, and `verify.yml` must pass again.
 3. For each product, **an earlier image**: `site.yml` moves the three services to another image (the pinned
    one with a label added, so the program is the same). Then the inventory names the pinned image again, and
-   `site.yml` ends before the restart as in step 2. `verify.yml` must fail. Then the container ends, and
-   systemd, which still has the earlier unit loaded, starts the earlier image again, so that the process is
-   newer than every installed file. `verify.yml` must fail again, and `site.yml` must repair it as in step 2.
+   `site.yml` ends before the restart as in step 2. `verify.yml` must fail and name the image. Then the
+   container ends, and systemd, which still has the earlier unit loaded, starts the earlier image again, so
+   that the process is newer than every installed file. `verify.yml` must fail again, and `site.yml` must
+   repair it as in step 2.
 4. `site.yml`: `changed=0`.
 5. `remove.yml` with `bastion_remove_data=true`: units, processes, containers, settings, data directories and
    the ownership record are gone.
