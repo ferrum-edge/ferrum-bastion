@@ -5,8 +5,8 @@
 # Inputs:
 #   ferrum_host_outdated_unit: systemd unit name (e.g., 'ferrum-edge.service')
 #   ferrum_host_outdated_files: the files the service reads only when it starts (unit, env files)
-#   ferrum_host_outdated_binary: the binary the service's main process must run; omit it for containers,
-#     whose image is named in the unit
+#   ferrum_host_outdated_binary: the binary the service's main process must run (no container), or
+#   ferrum_host_outdated_image: the image its main process, `docker run` or `podman run`, must name
 # Result: ferrum_host_outdated_reasons, empty when the service is current or not running.
 - name: Compare the running service with the installed files
   ansible.builtin.command:
@@ -16,13 +16,14 @@
       - -c
       - |
         import datetime, filecmp, json, os, subprocess, sys, time
-        unit, binary, paths = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+        unit, binary, image, paths = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
         show = subprocess.run(
-            ["systemctl", "show", unit, "--property=MainPID,NeedDaemonReload,ExecMainStartTimestamp"],
+            ["systemctl", "show", unit, "--property=MainPID,ExecMainStartTimestamp"],
             env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "TZ": "UTC"},
             stdout=subprocess.PIPE,
             text=True,
             check=True,
+            timeout=60,
         )
         state = dict(line.split("=", 1) for line in show.stdout.splitlines() if "=" in line)
         pid = int(state.get("MainPID") or 0)
@@ -35,6 +36,11 @@
                 # /proc/<pid>/exe still opens the binary that runs after the file was replaced.
                 if binary and os.path.isfile(binary) and not filecmp.cmp(f"/proc/{pid}/exe", binary, shallow=False):
                     reasons.append(f"it runs another binary than {binary}")
+                # By content like the binary, not by the unit file's time: a container that ended and
+                # was started again before systemd loaded the new unit is newer than the file.
+                with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                    if image and os.fsencode(image) not in fh.read().split(b"\0"):
+                        reasons.append(f"it runs another image than {image}")
             except (FileNotFoundError, ProcessLookupError):
                 # The process ended meanwhile; what starts next is read from the installed files.
                 print("[]")
@@ -53,12 +59,10 @@
             for path in paths:
                 if os.path.isfile(path) and os.stat(path).st_mtime > started:
                     reasons.append(f"{path} was written after it started")
-            # Also true of a process that started later, but from the unit loaded before.
-            if state.get("NeedDaemonReload") == "yes":
-                reasons.append("systemd has not loaded its unit file since that changed")
         print(json.dumps(reasons))
       - "{{ ferrum_host_outdated_unit }}"
       - "{{ ferrum_host_outdated_binary | default('') }}"
+      - "{{ ferrum_host_outdated_image | default('') }}"
       - "{{ ferrum_host_outdated_files | to_json }}"
     chdir: /
   register: ferrum_host_outdated_check

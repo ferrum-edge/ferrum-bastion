@@ -21,6 +21,7 @@
   vars:
     ferrum_host_outdated_unit: ferrum-edge.service
     ferrum_host_outdated_binary: "{{ ferrum_edge_binary_path if ferrum_edge_install_method == 'binary' else '' }}"
+    ferrum_host_outdated_image: "{{ ferrum_edge_image if ferrum_edge_install_method == 'container' else '' }}"
     ferrum_host_outdated_files:
       - /etc/systemd/system/ferrum-edge.service
       - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"

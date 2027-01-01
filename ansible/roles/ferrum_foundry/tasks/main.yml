@@ -148,6 +148,7 @@
     tasks_from: outdated_service.yml
   vars:
     ferrum_host_outdated_unit: ferrum-foundry.service
+    ferrum_host_outdated_image: "{{ ferrum_foundry_image }}"
     ferrum_host_outdated_files:
       - /etc/systemd/system/ferrum-foundry.service
       - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"

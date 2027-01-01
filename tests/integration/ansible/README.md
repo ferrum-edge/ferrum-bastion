@@ -77,7 +77,7 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    before any host play.
 5. Drift: an env file edited on the host is reported by `drift.yml` (host untouched) and repaired
    by `site.yml`. Then Edge is left as by a run that ended before the restart: the installed files
-   are right, and the process still has the previous binary, settings or unit. `verify.yml` refuses
+   are right, and the process still has the previous binary or settings. `verify.yml` refuses
    it (binary), `site.yml` restarts it each time, and the next `site.yml` is `changed=0`.
 6. Resources: a document with a broken integrity seal is refused by `ferrum-edge validate` and the
    live file stays; a valid document is installed and applied by SIGHUP (same PID; the new route

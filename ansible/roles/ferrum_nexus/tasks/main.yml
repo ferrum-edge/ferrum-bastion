@@ -325,6 +325,7 @@
     tasks_from: outdated_service.yml
   vars:
     ferrum_host_outdated_unit: ferrum-nexus.service
+    ferrum_host_outdated_image: "{{ ferrum_nexus_image }}"
     ferrum_host_outdated_files:
       - /etc/systemd/system/ferrum-nexus.service
       - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"

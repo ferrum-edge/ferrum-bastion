@@ -616,8 +616,12 @@ have migrated its database. `ferrum-bastion history --env <environment>` shows t
      `k delete job ferrum-nexus-migrate`: while the ended Job exists, no new one can be created. Then go on at step 4
      of section 5. If the migration succeeded, only its ledger check is left.
    - On VMs, the run can end after it installed a new version on a host and before it restarted the service. The next
-     `deploy` notices that and restarts the service, so do not restart it by hand. Bastion 1.7.0 and older do not notice
-     it: update Bastion first.
+     `deploy` notices that and restarts the service. Bastion 1.7.0 and older do not notice it. There, look at the
+     installed version on each Edge host: `/usr/local/bin/ferrum-edge version`, or the image in
+     `systemctl cat ferrum-edge.service` if Edge runs as a container. Only where that is the new version, run
+     `sudo systemctl daemon-reload && sudo systemctl restart ferrum-edge.service`, control planes first and one host at
+     a time. Do not restart a host that still has the old version: the old Edge keeps serving, but it does not start
+     on a database that the new one has migrated. `deploy` installs the new version there.
    - Go on at step 3 of section 5, also if Nexus was not reached: deploy again. Do not migrate before that. On
      Kubernetes and VMs the migrate command uses the Nexus version that is installed there, and the old one applies no
      migration. If `deploy` then fails at Nexus and the log names pending migrations, do steps 4 and 5 of section 5.

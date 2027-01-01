@@ -184,9 +184,10 @@ installer per host: re-rendered user data no longer applies to it.
   (`/var/cache/ferrum-bastion`): on a host that mounts it `noexec` the validation fails, before anything Edge runs from changes.
 - **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
   A run can end after such a change and before the restart. So every run also restarts an Edge,
-  Foundry or Nexus whose process runs another binary than the installed one, started before its unit
-  or an env file was written, or started from a unit that systemd has not loaded again since.
-  `verify.yml` fails on such a service.
+  Foundry or Nexus whose process runs another binary or image than the installed one, or started
+  before its unit or an env file was written. `verify.yml` fails on such a service. ansible-core
+  before 2.17.5 keeps the old time on a file it replaces, so there only another binary or image is
+  noticed. A reload (SIGHUP, binary method) that a run did not get to is not noticed.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`). `site.yml` (and so
   `ferrum-bastion deploy`) converges Edge control planes, then gateways and data planes, one host
   at a time: each host restarts and reports `/health` ready before the next starts, and the first

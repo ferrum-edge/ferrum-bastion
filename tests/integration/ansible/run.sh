@@ -1617,7 +1617,6 @@ repaired() { # repaired <log name> <reason>: site.yml restarts the outdated Edge
   [[ "$play_changed" == "2" ]] || die "$1: site.yml changed=$play_changed, expected only the restart"
   [[ "$(edge_pid)" != "$before" ]] || die "$1: site.yml did not restart the outdated Edge"
 }
-edge_unit=/etc/systemd/system/ferrum-edge.service
 # The binary: one trailing byte makes it another file that still runs.
 # shellcheck disable=SC2016 # expanded in the target
 in_target sh -ec '
@@ -1643,20 +1642,10 @@ wait_ready "the previous settings"
 sleep 2 # the start is known to the second
 in_target sh -c 'cat /root/ferrum-edge.env >/etc/ferrum/ferrum-edge.env'
 repaired site-outdated-settings '/etc/ferrum/ferrum-edge.env was written after it started'
-# The unit: the process starts after the file was written, from the unit systemd loaded before.
-# shellcheck disable=SC2016 # expanded in the target
-in_target sh -ec '
-  cp -p "$1" /root/ferrum-edge.service
-  echo "# the previous unit" >>"$1"
-  systemctl daemon-reload
-  cat /root/ferrum-edge.service >"$1"
-  systemctl restart ferrum-edge.service' sh "$edge_unit"
-wait_ready "the previous unit"
-repaired site-outdated-unit 'systemd has not loaded its unit file since that changed'
 play site-outdated-again 0 site.yml
 [[ "$play_changed" == "0" ]] || die "site.yml changed=$play_changed after it restarted the outdated Edge"
 play verify-restarted 0 verify.yml
-record "an Edge left on the previous binary, settings or unit: refused by verify.yml, restarted by site.yml (then changed=0)" \
+record "an Edge left on the previous binary or settings: refused by verify.yml, restarted by site.yml (then changed=0)" \
   pass "$play_seconds"
 
 # 5. Resources document: validated before the swap, applied with SIGHUP (same PID).

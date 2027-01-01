@@ -66,12 +66,10 @@ class OutdatedService(unittest.TestCase):
         self.process.kill()
         self.process.wait()
 
-    def reasons(self, pid: int | None = None, reload: str = "no", recorded: float | None = None,
-                binary: bool = True) -> list[str]:
+    def reasons(self, pid: int | None = None, recorded: float | None = None, image: str = "") -> list[str]:
         stamp = time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(recorded or self.started))
-        show = (f"MainPID={self.process.pid if pid is None else pid}\nNeedDaemonReload={reload}\n"
-                f"ExecMainStartTimestamp={stamp}\n")
-        argv = ["-c", "ferrum-edge.service", str(self.binary) if binary else "",
+        show = f"MainPID={self.process.pid if pid is None else pid}\nExecMainStartTimestamp={stamp}\n"
+        argv = ["-c", "ferrum-edge.service", "" if image else str(self.binary), image,
                 json.dumps([str(self.unit), str(self.dir / "absent.env")])]
         out = io.StringIO()
         with (
@@ -100,8 +98,6 @@ class OutdatedService(unittest.TestCase):
         self.write_later(-60)
         self.replace_binary(b"\n")
         self.assertEqual(self.reasons(), [f"it runs another binary than {self.binary}"])
-        # The container method has no binary to compare: the image is named in the unit.
-        self.assertEqual(self.reasons(binary=False), [])
 
     def test_the_same_binary_installed_again(self) -> None:
         self.write_later(-60)
@@ -122,11 +118,13 @@ class OutdatedService(unittest.TestCase):
         self.write_later(-60)
         self.assertEqual(self.reasons(recorded=self.started - 86400), [])
 
-    def test_a_unit_file_systemd_has_not_loaded(self) -> None:
+    def test_another_image(self) -> None:
+        # The image is a whole argument of the main process; "300" stands in for it here. The unit file
+        # is older than the process, as after a container that ended and was started again.
         self.write_later(-60)
-        self.assertEqual(
-            self.reasons(reload="yes"), ["systemd has not loaded its unit file since that changed"]
-        )
+        self.assertEqual(self.reasons(image="300"), [])
+        for other in ("301", "30"):
+            self.assertEqual(self.reasons(image=other), [f"it runs another image than {other}"])
 
     def test_a_service_that_does_not_run(self) -> None:
         self.write_later(60)
@@ -153,8 +151,10 @@ class RolesUseTheCheck(unittest.TestCase):
                 }
                 given = check_vars(role / "main.yml")
                 compared = set(given["ferrum_host_outdated_files"])
+                self.assertIn(f"ferrum_{product}_image", given["ferrum_host_outdated_image"])
                 if product == "edge":
                     self.assertIn("ferrum_edge_binary_path", given["ferrum_host_outdated_binary"])
+                    self.assertIn("== 'container'", given["ferrum_host_outdated_image"])
                     compared.add("{{ ferrum_edge_binary_path }}")
                 self.assertEqual(written, compared)
 
