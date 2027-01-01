@@ -51,6 +51,7 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 18 | 2026-12-29T14:36:41Z | `make e2e-kind` at commit `cac0e48` (suite 2026.12.2 as released; [record](../../../docs/qualification/2026-12-29-local.md)) | PASS | 39 passed, 0 failed | 167 s |
 | 19 | 2026-12-30T13:39:40Z | `make e2e-kind` at commit `4ef97bf` (suite 2026.12.3; [record](../../../docs/qualification/2026-12-30-local.md)) | FAIL | none: PostgreSQL never became ready, because the machine had no room for a second kind cluster | 342 s |
 | 20 | 2026-12-30T14:09:59Z | the same, with the other cluster stopped | PASS | 39 passed, 0 failed | 162 s |
+| 21 | 2027-01-01T01:56:00Z | `make e2e-kind` at commit `3234346` (suite 2027.01.0; [record](../../../docs/qualification/2027-01-01-local.md)) | PASS | 39 passed, 0 failed | 167 s |
 
 Run 16 used the same host, tools and node image as the table above, with the images of suite 2026.12.1:
 
@@ -84,6 +85,15 @@ suite 2026.12.3:
 | Edge 1.6.0, vendored chart `ferrum-gateway-v1.6.0` | `sha256:ee8f41fba300e079d6955a0a88442904db18722513c74c68d3636b6e3099e076` |
 | Foundry 1.6.0 | `sha256:956b4758726fec5ba00a5ea947b5ce7343683bfffe2f877b17cdbbb113522d24` |
 | Nexus 1.6.0, local build of `b055ae5` | `sha256:09ea943331a1214136ddd1668efc79103a12c4f5fdf47c55e23370af602e6db2` |
+| PostgreSQL 16.16-alpine | `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` |
+
+Run 21 used the same host, tools and node image, and has the same 39 assertions. Its images are those of suite 2027.01.0:
+
+| Image | Digest |
+|---|---|
+| Edge 1.7.0, vendored chart `ferrum-gateway-v1.7.0` | `sha256:e64576587891c0a674c8c998f2ad932443ecb86c7e76eb40bafa4fdc15c2da69` |
+| Foundry 1.7.0 | `sha256:331cf91b705cbb074ecb06a919648afa69eae714abc57286afa641e17461ba04` |
+| Nexus 1.7.0, local build of `820015a` | `sha256:2ccacaef507005170f7bf0cc0d8b7c6e6547e5fc2eb6593fcf92ebbe9206eeee` |
 | PostgreSQL 16.16-alpine | `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` |
 
 ### Phase timings (seconds)

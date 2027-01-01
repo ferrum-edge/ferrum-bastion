@@ -1,5 +1,24 @@
 # Alloy integration: recorded results
 
+## Suite 2027.01.0, 2027-01-01
+
+| Item | Value |
+|---|---|
+| Bastion commit | `3234346` |
+| Host | macOS arm64, Docker 29.5.2 (`linux/arm64`), OpenSSL 3.6.4 |
+| ferrum-alloy | `1.7.0`, tag `v1.7.0` = `82ecc460dc128ddba9d846c8504cbf4dbcc9b7bf` (`Cargo.lock`) |
+| ferrum-alloy-cli | `1.7.0` from crates.io; `ferrum-alloy version` prints Edge contract v1.7.0 (`4b510626b22c…`) |
+| Ferrum Edge image | `docker.io/ferrumedge/ferrum-edge@sha256:e64576587891c0a674c8c998f2ad932443ecb86c7e76eb40bafa4fdc15c2da69` (1.7.0) |
+| GitForgeOps image | `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:cefa22add2cf10b8cb77ca8245c3ec8de2f648872ab1dd4ebe2cd6f216a56584` (1.7.0) |
+| Rust | host `rustc 1.100.1` |
+
+| Started (UTC) | Command | Result |
+|---|---|---|
+| 2027-01-01T01:49:05Z | `ALLOY_CLI_PATH=<ferrum-alloy 1.7.0> tests/integration/alloy/run.sh` | exit 0, 42 PASS, 0 FAIL, 0 SKIP, 35 s |
+
+The committed export is that of Alloy 1.7.0. The run compared it with the CLI's output, validated it in both images
+and ran the snippet in Edge.
+
 ## Suite 2026.12.3, 2026-12-30
 
 | Item | Value |
