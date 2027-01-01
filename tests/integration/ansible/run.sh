@@ -1619,6 +1619,7 @@ repaired() { # repaired <log name> <reason>: site.yml restarts the outdated Edge
 }
 edge_unit=/etc/systemd/system/ferrum-edge.service
 # The binary: one trailing byte makes it another file that still runs.
+# shellcheck disable=SC2016 # expanded in the target
 in_target sh -ec '
   b=/usr/local/bin/ferrum-edge
   cp -p "$b" "$b.pinned"
@@ -1643,6 +1644,7 @@ sleep 2 # the start is known to the second
 in_target sh -c 'cat /root/ferrum-edge.env >/etc/ferrum/ferrum-edge.env'
 repaired site-outdated-settings '/etc/ferrum/ferrum-edge.env was written after it started'
 # The unit: the process starts after the file was written, from the unit systemd loaded before.
+# shellcheck disable=SC2016 # expanded in the target
 in_target sh -ec '
   cp -p "$1" /root/ferrum-edge.service
   echo "# the previous unit" >>"$1"
