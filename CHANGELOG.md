@@ -14,6 +14,13 @@ All notable changes to this project are documented here. The format follows
   before. `verify` fails on such a service, also when somebody changed its unit or env file by hand and did not restart
   it. Deploy again in that case.
 
+### Added
+
+- CI now deploys Foundry, Nexus and the Edge container method to a host with the Ansible roles (job `ansible-containers`,
+  `make test-ansible-containers`). It also leaves each service on earlier settings and on an earlier image, and checks that
+  `verify.yml` refuses it and `site.yml` restarts it. Until now CI ran the Edge binary method only. The test installs the
+  products on the machine it runs on, so it refuses to run outside a GitHub-hosted runner.
+
 ## [1.7.0] - 2027-01-01
 
 New stacks start on suite `2027.01.0`, the 1.7.0 releases of the Ferrum products.

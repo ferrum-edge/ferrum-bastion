@@ -190,7 +190,7 @@ make check
 `make check` runs what CI runs without containers: catalog, unit tests, the CLI's tests, release tooling,
 linters, security scans and `test-terraform`. A tool that is not installed is skipped and listed at the
 end; CI has them all (`STRICT=1 make check` makes a missing one an error). It does not run the suites of
-section 6, `test-ansible`, `zizmor` or `make catalog-online`.
+section 6, `test-ansible`, `test-ansible-containers` (only CI can run it), `zizmor` or `make catalog-online`.
 
 `make catalog` runs `suite-release.py sync --check`, so a pin left on the old suite fails CI.
 - **A rule that matches nothing** also fails. When a pin site moves, update its rule in
