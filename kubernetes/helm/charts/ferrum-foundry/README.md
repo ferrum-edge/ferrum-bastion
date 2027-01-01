@@ -1,7 +1,7 @@
 # ferrum-foundry (Bastion bridge chart)
 
 Deploys [Ferrum Foundry](https://github.com/ferrum-edge/ferrum-foundry) v1.7.0 (commit
-`@@FOUNDRY_COMMIT@@`), the admin UI/BFF for Ferrum Edge. Upstream publishes
+`0f57d2e9a2f927803e4ee0bcd5598982f55fa8f1`), the admin UI/BFF for Ferrum Edge. Upstream publishes
 an image but no Helm chart; this chart is a thin Bastion-owned bridge that only maps documented
 upstream settings (`server/config.ts`) to Kubernetes objects. Every environment variable it sets is
 cited in `templates/deployment.yaml`.

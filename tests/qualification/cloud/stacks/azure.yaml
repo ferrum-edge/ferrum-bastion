@@ -11,7 +11,7 @@ metadata:
     bastion-qualification: "@RUN_LABEL@"
     bastion-expires: "@EXPIRES@"
 spec:
-  suite: "2026.12.3"
+  suite: "2027.01.0"
   profile: gateway
   products:
     edge:

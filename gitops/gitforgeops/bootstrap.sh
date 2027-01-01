@@ -3,7 +3,7 @@
 #
 #   bootstrap.sh --owner OWNER --repo NAME --environments ENV[,ENV...] --gateway-url [ENV=]https://URL [options]
 #
-# Default mode is --dry-run: it prints, for GitForgeOps v1.6.0, the copy-at-release-commit steps, the
+# Default mode is --dry-run: it prints, for GitForgeOps v1.7.0, the copy-at-release-commit steps, the
 # bootstrap_repo_settings.py invocations, the environment secret NAMES, and the .gitforgeops/config.yaml it
 # would commit. A dry run changes nothing and makes no network call. Acting needs BOTH --execute and
 # --i-understand-this-modifies-github; either one alone is refused (exit 3).
@@ -19,9 +19,9 @@
 set -euo pipefail
 
 # Pinned GitForgeOps release (catalog/products/gitforgeops.yaml; checked against the catalog at startup).
-readonly GFO_TAG="v1.6.0"
-readonly GFO_SHA="a102deedb8070a875ca370fce08aa7913da7e2fe"
-readonly GFO_DIGEST="sha256:c51a91d27a6a1198c2300fd178c6e88ec80871d0661cee61de28492699e24f83"
+readonly GFO_TAG="v1.7.0"
+readonly GFO_SHA="93240bf4239da0b1ea4fc7a404f34948dd6af1d1"
+readonly GFO_DIGEST="sha256:cefa22add2cf10b8cb77ca8245c3ec8de2f648872ab1dd4ebe2cd6f216a56584"
 readonly GFO_IMAGE="docker.io/ferrumedge/ferrum-edge-git-forge-ops@${GFO_DIGEST}"
 readonly GFO_UPSTREAM="https://github.com/ferrum-edge/ferrum-edge-git-forge-ops.git"
 readonly CONFIG_BRANCH="gitforgeops/bootstrap-config"

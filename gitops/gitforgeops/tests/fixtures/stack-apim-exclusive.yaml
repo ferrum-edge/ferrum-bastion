@@ -5,7 +5,7 @@ metadata:
   name: acme-apim-exclusive
   organization: acme
 spec:
-  suite: 2026.12.3
+  suite: 2027.01.0
   profile: api-management
   products:
     gitforgeops:

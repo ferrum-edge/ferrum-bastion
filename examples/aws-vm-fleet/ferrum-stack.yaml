@@ -19,7 +19,7 @@ metadata:
   name: shop
   organization: example
 spec:
-  suite: "2026.12.3"
+  suite: "2027.01.0"
   profile: gateway
   products:
     edge:

@@ -13,9 +13,9 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/../../.." && pwd)"
 bootstrap="$repo_root/gitops/gitforgeops/bootstrap.sh"
-readonly GFO_TAG="v1.6.0"
-readonly GFO_SHA="a102deedb8070a875ca370fce08aa7913da7e2fe"
-readonly GFO_IMAGE="docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:c51a91d27a6a1198c2300fd178c6e88ec80871d0661cee61de28492699e24f83"
+readonly GFO_TAG="v1.7.0"
+readonly GFO_SHA="93240bf4239da0b1ea4fc7a404f34948dd6af1d1"
+readonly GFO_IMAGE="docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:cefa22add2cf10b8cb77ca8245c3ec8de2f648872ab1dd4ebe2cd6f216a56584"
 
 checkout=""
 while [ "$#" -gt 0 ]; do

@@ -14,7 +14,7 @@ Upstream facts are cited as `ferrum-alloy@v1.0.0 <path>:<line>` (tag `v1.0.0`, c
 
 | Path | What it is |
 |---|---|
-| [`reference-service/`](reference-service/) | The Rust service: `Cargo.toml` (git dependency pinned to tag `v1.6.0`; `Cargo.lock` records its commit), `src/main.rs`, the service manifest `ferrum-service.toml`, a multi-stage `Dockerfile` |
+| [`reference-service/`](reference-service/) | The Rust service: `Cargo.toml` (git dependency pinned to tag `v1.7.0`; `Cargo.lock` records its commit), `src/main.rs`, the service manifest `ferrum-service.toml`, a multi-stage `Dockerfile` |
 | [`kubernetes/`](kubernetes/) | Kustomize base: ServiceAccount, Deployment, Service, NetworkPolicy, ConfigMap from `alloy.toml`. Optional extras: `servicemonitor.yaml` (Prometheus Operator) and `certificates.yaml` (cert-manager) |
 | [`compose/compose.snippet.yaml`](compose/compose.snippet.yaml) | Compose service with a loopback-only port, a read-only root filesystem and a file secret for the management token |
 | [`edge/`](edge/) | Ferrum Edge resources for the service: `resources.snippet.yaml` (one file-mode document) and `gitforgeops/resources/ferrum/…` (the same resources as a GitForgeOps tree). **Customer- or GitForgeOps-owned; Bastion never applies them** |
@@ -55,7 +55,7 @@ variables with this prefix.
 
 `ferrum-alloy check --config alloy.toml --features otel,tls,edge` validates a configuration
 offline. Install the CLI with
-`cargo install --locked --git https://github.com/ferrum-edge/ferrum-alloy --tag v1.6.0 ferrum-alloy-cli`.
+`cargo install --locked --git https://github.com/ferrum-edge/ferrum-alloy --tag v1.7.0 ferrum-alloy-cli`.
 `--no-env` ignores the token file, so a non-loopback management bind then reports an error. That
 is expected.
 

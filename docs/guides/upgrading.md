@@ -17,7 +17,7 @@ to, both `YYYY.MM.N` ids.
 | 2026.12.1 to 2026.12.2 | Bastion 1.5.0 | **[Edge and Nexus](#to-the-products-150-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
 | 2026.12.2 to 2026.12.3 | Bastion 1.6.0 | **[Nexus](#to-the-products-160-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
 
-**No path leads to `@@SUITE@@` yet**: nobody has rehearsed that upgrade. `lock` refuses it (BST-2004). Stay on
+**No path leads to `2027.01.0` yet**: nobody has rehearsed that upgrade. `lock` refuses it (BST-2004). Stay on
 2026.12.3, which Bastion 1.7.0 supports.
 
 Bastion 1.4.0 itself offers none: there `lock` refuses the first move (BST-2004), and the later suites are unknown. No
@@ -273,7 +273,7 @@ Resolve every finding before you stop anything.
 
 ### To the products' 1.7.0 releases
 
-Suite @@SUITE@@ has Edge and Nexus 1.7.0. This is a summary of what their documents say about the move from 1.6.0.
+Suite 2027.01.0 has Edge and Nexus 1.7.0. This is a summary of what their documents say about the move from 1.6.0.
 
 - **Edge 1.7.0 fixes a vulnerability.** In 1.6.0 and older, one AI request can use up the memory of the gateway, on a
   route with `ai_semantic_cache`, or with `ai_semantic_firewall` and request inspection
@@ -779,7 +779,7 @@ and two systemd containers with a control plane and a data plane as separate tar
 migrated database. All stacks were put back from their backups, also after upgrades that were cut off. The
 [record](../qualification/2026-12-30-suite-upgrade.md) has the results and the limits.
 
-**The move from 2026.12.3 to @@SUITE@@ has not been run.**
+**The move from 2026.12.3 to 2027.01.0 has not been run.**
 
 **Not exercised:** real virtual machines (the two hosts were containers with systemd); managed Kubernetes, managed
 databases, and the cloud blueprints; control planes with data planes on Kubernetes or Compose; several hosts per

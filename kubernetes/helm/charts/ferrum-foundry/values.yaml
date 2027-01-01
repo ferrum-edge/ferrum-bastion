@@ -9,7 +9,7 @@
 
 # Digest-only image reference. Rendering FAILS when digest is empty.
 # Catalog pin (catalog/products/foundry.yaml): docker.io/ferrumedge/ferrum-foundry
-#   @sha256:@@FOUNDRY_IMAGE_DIGEST@@ (v1.7.0)
+#   @sha256:331cf91b705cbb074ecb06a919648afa69eae714abc57286afa641e17461ba04 (v1.7.0)
 image:
   repository: docker.io/ferrumedge/ferrum-foundry
   digest: ""

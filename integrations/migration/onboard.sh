@@ -34,8 +34,8 @@
 # See docs/migration/README.md for the full guide.
 set -euo pipefail
 
-readonly MIGRATION_VERSION="1.6.0"   # catalog/products/migration.yaml (suite 2026.12.3)
-readonly EDGE_VERSION="1.6.0"        # catalog/products/edge.yaml
+readonly MIGRATION_VERSION="1.7.0"   # catalog/products/migration.yaml (suite 2027.01.0)
+readonly EDGE_VERSION="1.7.0"        # catalog/products/edge.yaml
 readonly EXIT_USAGE=2 EXIT_MIGRATE=3 EXIT_REVIEW=4 EXIT_VALIDATE=5 EXIT_DEPLOY=6 EXIT_ACCEPT=7 EXIT_PREREQ=8
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

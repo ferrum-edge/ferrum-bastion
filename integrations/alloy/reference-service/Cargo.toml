@@ -1,7 +1,7 @@
-# Ferrum Bastion reference service built with Ferrum Alloy v1.6.0.
+# Ferrum Bastion reference service built with Ferrum Alloy v1.7.0.
 #
 # Alloy is also on crates.io; the service pins the release tag, and Cargo.lock its commit
-# (ferrum-alloy@v1.6.0 docs/getting-started.md:3).
+# (ferrum-alloy@v1.7.0 docs/getting-started.md:3).
 [package]
 name = "reference-service"
 description = "Minimal Ferrum Alloy service that Bastion uses as a reference deployment behind Ferrum Edge"
@@ -21,7 +21,7 @@ path = "src/main.rs"
 #   otel  - OTLP/HTTP trace export (FERRUM_ALLOY_OTLP_ENABLED / FERRUM_ALLOY_OTLP_ENDPOINT)
 #   tls   - rustls listener and verified client-certificate identity (SPIFFE gateway identity)
 #   edge  - Ferrum Edge trust modes (edge.mode = gateway_required) and GatewayContext
-ferrum-alloy = { git = "https://github.com/ferrum-edge/ferrum-alloy", tag = "v1.6.0", features = ["otel", "tls", "edge"] }
+ferrum-alloy = { git = "https://github.com/ferrum-edge/ferrum-alloy", tag = "v1.7.0", features = ["otel", "tls", "edge"] }
 # Same direct dependencies the `ferrum-alloy new` template writes
 # (crates/ferrum-alloy-cli/templates/base/Cargo.toml.tmpl).
 axum = "0.8"
