@@ -1597,6 +1597,59 @@ play site-3 0 site.yml
 in_target grep -q 'FERRUM_LOG_LEVEL="debug"' /etc/ferrum/ferrum-edge.env && die "site.yml did not repair drift"
 record "drift detected by drift.yml (changed=$play_changed), host untouched, repaired by site.yml" pass "$play_seconds"
 
+# 4b. A run that ended after it installed something and before the restart: the files are the pinned
+# ones, so no task changes, and Edge still runs with the previous ones. verify.yml refuses that, and
+# the next site.yml restarts Edge.
+edge_pid() { in_target systemctl show -p MainPID --value ferrum-edge.service; }
+wait_ready() {
+  for _ in $(seq 1 60); do
+    [[ "$(http_code http://127.0.0.1:9000/health)" == "200" ]] && return 0
+    sleep 0.5
+  done
+  die "$1: /health not 200"
+}
+# reported <log name> <text>: the play printed it. Ansible wraps a long message over several lines.
+reported() { tr -s '[:space:]' ' ' <"$work/$1.log" | grep -F -- "$2" >/dev/null; }
+repaired() { # repaired <log name> <reason>: site.yml restarts the outdated Edge and names the reason
+  local before
+  before=$(edge_pid)
+  play "$1" 0 site.yml
+  reported "$1" "$2" || die "$1: site.yml did not report '$2'"
+  # The restart and its reason; the installed files were the right ones already.
+  [[ "$play_changed" == "2" ]] || die "$1: site.yml changed=$play_changed, expected only the restart"
+  [[ "$(edge_pid)" != "$before" ]] || die "$1: site.yml did not restart the outdated Edge"
+}
+# The binary: one trailing byte makes it another file that still runs.
+# shellcheck disable=SC2016 # expanded in the target
+in_target sh -ec '
+  b=/usr/local/bin/ferrum-edge
+  cp -p "$b" "$b.pinned"
+  cp -p "$b" "$b.previous"
+  printf "\n" >>"$b.previous"
+  mv -f "$b.previous" "$b"
+  systemctl restart ferrum-edge.service'
+wait_ready "the previous binary"
+in_target mv -f /usr/local/bin/ferrum-edge.pinned /usr/local/bin/ferrum-edge
+play verify-outdated fail verify.yml
+reported verify-outdated 'ferrum-edge.service is outdated: it runs another binary than /usr/local/bin/ferrum-edge' \
+  || die "verify.yml did not refuse an Edge that runs another binary"
+repaired site-outdated-binary 'it runs another binary than /usr/local/bin/ferrum-edge'
+in_target cmp "/proc/$(edge_pid)/exe" /usr/local/bin/ferrum-edge || die "Edge does not run the installed binary"
+# The settings: Edge starts with others, then the role's are written back.
+in_target sh -ec '
+  cp -p /etc/ferrum/ferrum-edge.env /root/ferrum-edge.env
+  echo "FERRUM_LOG_LEVEL=\"debug\"" >>/etc/ferrum/ferrum-edge.env
+  systemctl restart ferrum-edge.service'
+wait_ready "the previous settings"
+sleep 2 # the start is known to the second
+in_target sh -c 'cat /root/ferrum-edge.env >/etc/ferrum/ferrum-edge.env'
+repaired site-outdated-settings '/etc/ferrum/ferrum-edge.env was written after it started'
+play site-outdated-again 0 site.yml
+[[ "$play_changed" == "0" ]] || die "site.yml changed=$play_changed after it restarted the outdated Edge"
+play verify-restarted 0 verify.yml
+record "an Edge left on the previous binary or settings: refused by verify.yml, restarted by site.yml (then changed=0)" \
+  pass "$play_seconds"
+
 # 5. Resources document: validated before the swap, applied with SIGHUP (same PID).
 pid_before=$(in_target systemctl show -p MainPID --value ferrum-edge.service)
 play site-invalid fail site.yml -e "ferrum_edge_config_src=$work/resources.invalid.yaml"

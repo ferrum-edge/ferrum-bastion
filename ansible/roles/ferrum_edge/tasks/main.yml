@@ -341,6 +341,28 @@
       not ferrum_edge_mounted.exists
       or (ferrum_edge_mounted.dev, ferrum_edge_mounted.inode) != (ferrum_edge_live.dev, ferrum_edge_live.inode)
 
+# An earlier run may have ended after it installed something and before the restart (ferrum_host's
+# tasks/outdated_service.yml): nothing changes now, so the tasks above do not notify.
+- name: Compare the running Edge with what is installed
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: outdated_service.yml
+  vars:
+    ferrum_host_outdated_unit: ferrum-edge.service
+    ferrum_host_outdated_binary: "{{ ferrum_edge_binary_path if ferrum_edge_install_method == 'binary' else '' }}"
+    ferrum_host_outdated_image: "{{ ferrum_edge_image if ferrum_edge_install_method == 'container' else '' }}"
+    ferrum_host_outdated_files:
+      - /etc/systemd/system/ferrum-edge.service
+      - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
+      - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
+
+- name: Restart Edge if it still runs with what was installed before
+  ansible.builtin.debug:
+    msg: "ferrum-edge.service is outdated: {{ ferrum_host_outdated_reasons | join('; ') }}; restarting it"
+  changed_when: true
+  notify: Restart ferrum-edge
+  when: ferrum_host_outdated_reasons | length > 0
+
 # Handlers first: a fresh install starts once, after daemon-reload, with its final configuration.
 - name: Apply pending restarts and reloads
   ansible.builtin.meta: flush_handlers

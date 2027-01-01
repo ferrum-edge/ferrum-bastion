@@ -615,10 +615,10 @@ have migrated its database. `ferrum-bastion history --env <environment>` shows t
      the container of `dc run` has ended. On Kubernetes, read `k logs job/ferrum-nexus-migrate`, then run
      `k delete job ferrum-nexus-migrate`: while the ended Job exists, no new one can be created. Then go on at step 4
      of section 5. If the migration succeeded, only its ledger check is left.
-   - On VMs, the run can end after it installed the new Edge on a host and before it restarted the service. A later
-     `deploy` then finds nothing to change, and the old Edge keeps running. So look at the installed version on each
-     Edge host: `/usr/local/bin/ferrum-edge version`, or the image in `systemctl cat ferrum-edge.service` if Edge runs
-     as a container. Only where that is the new version, run
+   - On VMs, the run can end after it installed a new version on a host and before it restarted the service. The next
+     `deploy` notices that and restarts the service. Bastion 1.7.0 and older do not notice it. There, look at the
+     installed version on each Edge host: `/usr/local/bin/ferrum-edge version`, or the image in
+     `systemctl cat ferrum-edge.service` if Edge runs as a container. Only where that is the new version, run
      `sudo systemctl daemon-reload && sudo systemctl restart ferrum-edge.service`, control planes first and one host at
      a time. Do not restart a host that still has the old version: the old Edge keeps serving, but it does not start
      on a database that the new one has migrated. `deploy` installs the new version there.

@@ -14,6 +14,27 @@
     fail_msg: "ferrum-edge.service is not enabled and active: {{ ferrum_edge_unit_state.stdout_lines | join(', ') }}"
     quiet: true
 
+- name: Compare the running Edge with what is installed
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: outdated_service.yml
+  vars:
+    ferrum_host_outdated_unit: ferrum-edge.service
+    ferrum_host_outdated_binary: "{{ ferrum_edge_binary_path if ferrum_edge_install_method == 'binary' else '' }}"
+    ferrum_host_outdated_image: "{{ ferrum_edge_image if ferrum_edge_install_method == 'container' else '' }}"
+    ferrum_host_outdated_files:
+      - /etc/systemd/system/ferrum-edge.service
+      - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
+      - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
+
+- name: Require the running Edge to be the installed one
+  ansible.builtin.assert:
+    that: ferrum_host_outdated_reasons | length == 0
+    fail_msg: >-
+      ferrum-edge.service is outdated: {{ ferrum_host_outdated_reasons | join('; ') }}. Deploy again; that
+      restarts it.
+    quiet: true
+
 - name: Check the installed binary
   ansible.builtin.stat:
     path: "{{ ferrum_edge_binary_path }}"
