@@ -1,0 +1,207 @@
+# Keeps, and compares, what a product's running service was started with (issues #171, #173).
+# The product roles restart or reload a service only when one of their tasks changed something. A run
+# that ends between such a change and the restart leaves the old process running, and the next run
+# finds nothing to change. File times alone do not show that reliably, so every service has a record
+# on the host, for root only: which process it is about (systemd's InvocationID, the main process and
+# the last change of the unit's state, which a reload is) and a digest of each file that this process
+# has read. A digest is an HMAC-SHA256 with a random key of this record, or "missing" for a file that
+# was not there, or null when it is not certain which version the process has read: that counts as
+# outdated. So a run that ends anywhere costs at most one restart or reload too many, and never leaves
+# an old process unnoticed. Without a record of this process the time of a file decides.
+# Nothing secret leaves the script: it prints only reasons with paths.
+# Inputs:
+#   ferrum_host_service: what the product's role says about its service (its vars/main.yml):
+#     unit: systemd unit name (e.g., 'ferrum-edge.service')
+#     record: path of the record; a write goes through the same path with '.tmp' behind it
+#     start_files: the files the service reads only when it starts (unit, env files); '' is skipped
+#     reload_files: the files it reads again on a reload; '' is skipped
+#     binary: the binary its main process must run (no container), or ''
+#     image: the image its main process, `docker run` or `podman run`, must name, or ''
+#   ferrum_host_state_mode:
+#     seed: before the role changes a file. Binds the record to the running process, or writes the
+#           first one. Keeps the digest of a file that is already another one than the process read.
+#     check: read-only, for outdated_service.yml. Prints why the service needs a restart or a reload.
+#     commit: after the restart or reload, the start and the health gate. Records the installed files.
+#             Fails when the service does not run, or still runs with an earlier file.
+- name: "Look at what the running service was started with: {{ ferrum_host_state_mode }}"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -I
+      - -c
+      - |
+        import contextlib, datetime, filecmp, hashlib, hmac, json, os, stat, subprocess, sys, time
+        mode, service = sys.argv[1], json.loads(sys.argv[2])
+        unit, record_path = service["unit"], service["record"]
+        start_files = [p for p in service["start_files"] if p]
+        reload_files = [p for p in service["reload_files"] if p]
+        show = subprocess.run(
+            ["systemctl", "show", unit, "--property=MainPID,InvocationID,NeedDaemonReload,"
+             "ExecMainStartTimestamp,StateChangeTimestamp,StateChangeTimestampMonotonic"],
+            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "TZ": "UTC"},
+            stdout=subprocess.PIPE,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        state = dict(line.split("=", 1) for line in show.stdout.splitlines() if "=" in line)
+        pid = int(state.get("MainPID") or 0)
+        unit_changed = state.get("NeedDaemonReload") == "yes"
+        restart = []
+        try:
+            if pid:
+                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+                    # Field 22, in clock ticks since boot; the name in field 2 can hold spaces and ")".
+                    ticks = int(fh.read().rpartition(")")[2].split()[19])
+            if pid and mode == "check":
+                # /proc/<pid>/exe still opens the binary that runs after the file was replaced.
+                binary, image = service.get("binary"), service.get("image")
+                if binary and os.path.isfile(binary) and not filecmp.cmp(f"/proc/{pid}/exe", binary, shallow=False):
+                    restart.append(f"it runs another binary than {binary}")
+                # By content like the binary, not by the unit file's time: a container that ended and
+                # was started again before systemd loaded the new unit is newer than the file.
+                with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                    if image and os.fsencode(image) not in fh.read().split(b"\0"):
+                        restart.append(f"it runs another image than {image}")
+        except (FileNotFoundError, ProcessLookupError):
+            pid = 0  # It ended meanwhile.
+        if not pid:
+            if mode == "commit":
+                sys.exit(f"{unit} does not run.")
+            # What starts next is read from the installed files.
+            print(json.dumps({"restart": [], "reload": []}) if mode == "check" else "")
+            sys.exit(0)
+
+
+        def recorded_time(name):
+            """A time that systemd recorded, in whole seconds: the end of that second; 0 without one."""
+            try:
+                at = datetime.datetime.strptime(state.get(name, ""), "%a %Y-%m-%d %H:%M:%S UTC")
+            except ValueError:
+                return 0
+            return at.replace(tzinfo=datetime.timezone.utc).timestamp() + 1
+
+
+        # The start by today's clock and as systemd recorded it: the later one counts, so that a clock
+        # set forward or back since does not make a file look newer.
+        uptime = time.clock_gettime(time.CLOCK_BOOTTIME)
+        started = max(time.time() - uptime + ticks / os.sysconf("SC_CLK_TCK"), recorded_time("ExecMainStartTimestamp"))
+        loaded = max(started, recorded_time("StateChangeTimestamp"))
+
+
+        def read_record():
+            """The record, or {} when there is none or its content is not one of this version."""
+            try:
+                fd = os.open(record_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                return {}
+            except OSError:  # O_NOFOLLOW: a symlink
+                fd = None
+            found = os.fstat(fd) if fd is not None else None
+            if not found or not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o077:
+                sys.exit(f"Refusing {record_path}: it is not a regular file that only root can access. Delete it and deploy again.")
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                try:
+                    content = json.load(fh)
+                    if content["version"] == 1 and len(bytes.fromhex(content["hmacKey"])) == 32 and dict(content["files"]):
+                        return content
+                except (ValueError, KeyError, TypeError):
+                    pass
+            return {}
+
+
+        record = read_record()
+        files = record.get("files", {})
+        key = bytes.fromhex(record["hmacKey"]) if record else os.urandom(32)
+        invocation, change = state.get("InvocationID", ""), state.get("StateChangeTimestampMonotonic", "")
+        same_process = bool(invocation) and (record.get("invocationId"), record.get("mainPid")) == (invocation, pid)
+        same_load = same_process and record.get("stateChange") == change
+        # Each file, whether the record is about the process that read it last, and when that was.
+        reads = {p: (same_load, loaded) for p in reload_files}
+        reads.update({p: (same_process, started) for p in start_files})
+
+
+        def digest(path):
+            if not os.path.isfile(path):
+                return "missing"
+            mac = hmac.new(key, os.fsencode(path) + b"\0", hashlib.sha256)
+            with open(path, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    mac.update(block)
+            return mac.hexdigest()
+
+
+        def written_after(path):
+            return os.path.isfile(path) and os.stat(path).st_mtime > reads[path][1]
+
+
+        def is_changed_unit(path):
+            return unit_changed and os.path.basename(path) == unit
+
+
+        def read_by_process(path):
+            """The digest of what the process read of the file last, or None when that is not certain."""
+            if is_changed_unit(path):
+                return None
+            if reads[path][0] and path in files:
+                return files[path]
+            # A process that the record does not know: the record and the file's time must both agree.
+            now = digest(path)
+            return now if files.get(path, now) == now and not written_after(path) else None
+
+
+        def reasons(paths, event):
+            for path in paths:
+                was = read_by_process(path)
+                if is_changed_unit(path):
+                    yield "systemd has not loaded its current unit and drop-ins"
+                elif was != digest(path):
+                    how = "was written after" if written_after(path) else "may have changed since" if was is None else "changed since"
+                    yield f"{path} {how} {event}"
+
+
+        def write_record(new_files):
+            new = {"version": 1, "unit": unit, "invocationId": invocation, "mainPid": pid, "stateChange": change,
+                   "hmacKey": key.hex(), "files": new_files}
+            if new == record:
+                return
+            temporary = f"{record_path}.tmp"
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)  # A run was killed while it wrote.
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fd, 0o600)
+                if os.geteuid() == 0:
+                    os.fchown(fd, 0, 0)
+                json.dump(new, fh, indent=2, sort_keys=True)
+                fh.flush()
+                os.fsync(fd)
+            os.replace(temporary, record_path)
+            directory = os.open(os.path.dirname(record_path), os.O_RDONLY | os.O_DIRECTORY)
+            os.fsync(directory)
+            os.close(directory)
+
+
+        if mode == "check":
+            restart += reasons(start_files, "it started")
+            # A restart loads these files too.
+            reload = [] if restart else list(reasons(reload_files, "its last start or reload"))
+            print(json.dumps({"restart": restart, "reload": reload}))
+        elif mode == "seed":
+            write_record({p: read_by_process(p) for p in reads})
+        elif mode == "commit":
+            installed = {p: digest(p) for p in reads}
+            earlier = [p for p in reads if is_changed_unit(p) or (reads[p][0] and files.get(p, installed[p]) != installed[p])]
+            if earlier:
+                sys.exit(f"{unit} still runs with an earlier {', '.join(earlier)}. Deploy again.")
+            write_record(installed)
+        else:
+            sys.exit(f"Unknown mode {mode}")
+      - "{{ ferrum_host_state_mode }}"
+      - "{{ ferrum_host_service | to_json }}"
+    chdir: /
+  register: ferrum_host_service_state
+  changed_when: false
+  # Check mode writes nothing, but reports what a deployment would restart or reload.
+  check_mode: false
+  when: ferrum_host_state_mode == 'check' or not ansible_check_mode

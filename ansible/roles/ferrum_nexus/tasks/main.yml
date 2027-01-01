@@ -74,6 +74,7 @@
       - /etc/systemd/system/ferrum-nexus.service
       - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
       - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+      - "{{ ferrum_nexus_service_record }}"
     ferrum_host_check_container_backed: true
     ferrum_host_check_runtime_bin: "{{ ferrum_nexus_runtime_bin }}"
     ferrum_host_check_container_name: "{{ ferrum_nexus_container_name }}"
@@ -278,6 +279,15 @@
   ansible.builtin.include_tasks: data_owner.yml
   when: ferrum_nexus_data_owner_moves | bool
 
+# After the refusal checks, and before the first file that Nexus reads changes.
+- name: Record what the running Nexus was started with before anything changes
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_service_state.yml
+  vars:
+    ferrum_host_service: "{{ ferrum_nexus_service }}"
+    ferrum_host_state_mode: seed
+
 # After the refusal checks and the move, so a deploy they refuse leaves the settings a stopped Nexus
 # would start with as they were.
 - name: Write non-secret settings
@@ -324,12 +334,7 @@
     name: ferrum_host
     tasks_from: outdated_service.yml
   vars:
-    ferrum_host_outdated_unit: ferrum-nexus.service
-    ferrum_host_outdated_image: "{{ ferrum_nexus_image }}"
-    ferrum_host_outdated_files:
-      - /etc/systemd/system/ferrum-nexus.service
-      - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
-      - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+    ferrum_host_service: "{{ ferrum_nexus_service }}"
 
 - name: Restart Nexus if it still runs with what was installed before
   ansible.builtin.debug:
@@ -357,3 +362,12 @@
   retries: "{{ ferrum_nexus_health_retries }}"
   delay: "{{ ferrum_nexus_health_delay }}"
   when: not ansible_check_mode
+
+# Last, so that a run that ends before this restarts Nexus once more rather than not at all.
+- name: Record what the running Nexus was started with
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_service_state.yml
+  vars:
+    ferrum_host_service: "{{ ferrum_nexus_service }}"
+    ferrum_host_state_mode: commit

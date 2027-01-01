@@ -1,4 +1,15 @@
 ferrum_nexus_runtime_bin: "/usr/bin/{{ ferrum_nexus_container_runtime }}"
+# What the running service is compared with (ferrum_host's tasks/record_service_state.yml).
+ferrum_nexus_service_record: "{{ ferrum_nexus_config_dir }}/.bastion-service-nexus.json"
+ferrum_nexus_service:
+  unit: ferrum-nexus.service
+  record: "{{ ferrum_nexus_service_record }}"
+  image: "{{ ferrum_nexus_image }}"
+  start_files:
+    - /etc/systemd/system/ferrum-nexus.service
+    - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
+    - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+  reload_files: []
 ferrum_nexus_reserved_env:
   [NEXUS_HOST, NEXUS_PORT, NEXUS_PUBLIC_URL, NEXUS_TRUSTED_PROXIES, NEXUS_DB_DRIVER, NEXUS_SQLITE_PATH, FERRUM_ADMIN_URL, FERRUM_NAMESPACE]
 ferrum_nexus_role_env:

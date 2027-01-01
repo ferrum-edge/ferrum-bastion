@@ -183,13 +183,22 @@ installer per host: re-rendered user data no longer applies to it.
   previous configuration. The staged binary runs from `ferrum_edge_download_dir`
   (`/var/cache/ferrum-bastion`): on a host that mounts it `noexec` the validation fails, before anything Edge runs from changes.
 - **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
-  A run can end after such a change and before the restart. So every run also restarts an Edge,
-  Foundry or Nexus whose process runs another binary or image than the installed one, or started
-  before its unit or an env file was written. `verify.yml` fails on such a service. ansible-core
-  before 2.17.5 keeps the old time on a file it replaces, so there only another binary or image is
-  noticed. Also not noticed: a file written within about a second of the start, or after the host's
-  clock was set back; a unit that differs in more than the image, if the service restarted by itself
-  before systemd loaded it; and a reload (SIGHUP, binary method) that a run did not get to.
+  A run can end after such a change and before the restart, or after it replaced the resources
+  document and before the reload. So every run also restarts or reloads an Edge, Foundry or Nexus
+  that does not run with what is installed, and `verify.yml` fails on it. It fails too when somebody
+  changed the unit, an env file or the document by hand, also if they restarted the service: deploy
+  again.
+  The roles keep a record per service for this,
+  `/etc/ferrum/.bastion-service-<edge|foundry|nexus>.json`. It names the running process and has a
+  keyed digest of each file that the process has read, but no secret value, and only root can read it.
+  The first run on a host writes the record and restarts nothing for it. If you delete it, the next
+  run writes it again. A run that ends between the restart or reload and the update of the record costs
+  one more restart or reload.
+  The time of a file decides only without a record (an earlier version's run was cut off, or the record
+  was deleted), and when somebody changed a file, started the service with it and changed it back by
+  hand. Not noticed there: a file that was written within about a second of the start or reload, one
+  that ansible-core before 2.17.5 replaced (it keeps the old time), and any file if the host's clock was
+  changed since. The record shows that Edge got the signal to reload, not that it accepted the document.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`). `site.yml` (and so
   `ferrum-bastion deploy`) converges Edge control planes, then gateways and data planes, one host
   at a time: each host restarts and reports `/health` ready before the next starts, and the first

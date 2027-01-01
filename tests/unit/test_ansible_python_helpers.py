@@ -100,10 +100,10 @@ class PythonHelpersRunIsolated(unittest.TestCase):
         self.assertGreaterEqual(len(found), 13, sorted(found))
         for expected in (
             "roles/ferrum_host/tasks/check_unmanaged_product.yml",
-            "roles/ferrum_host/tasks/outdated_service.yml",
             "roles/ferrum_host/tasks/persist_legacy_data_dirs.yml",
             "roles/ferrum_host/tasks/record_data_dir_binding.yml",
             "roles/ferrum_host/tasks/record_product_group.yml",
+            "roles/ferrum_host/tasks/record_service_state.yml",
             "roles/ferrum_host/tasks/remove.yml",
             "roles/ferrum_host/tasks/remove_verified_data_dir.yml",
             "roles/ferrum_host/tasks/resolve_paths.yml",

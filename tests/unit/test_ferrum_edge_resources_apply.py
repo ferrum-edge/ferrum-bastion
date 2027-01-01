@@ -13,7 +13,9 @@ Run: python -m unittest discover -s tests/unit -p 'test_*.py'
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -329,6 +331,71 @@ class StaleContainerMount(unittest.TestCase):
 
     def test_binary_method_skips_the_check(self) -> None:
         self.assertFalse(self.restarts("binary"))
+
+
+@unittest.skipIf(Templar is None, "ansible-core is not installed")
+class MissedReload(unittest.TestCase):
+    """Issue #171: a run that ended after it replaced the document and before the SIGHUP. The next run
+    finds the document in place, so the copy does not notify; what the running Edge has read is compared
+    instead (test_ansible_outdated_service.py runs that comparison)."""
+
+    def service(self, **overrides) -> dict:
+        loader = DataLoader()
+        variables = {}
+        for part in ("defaults", "vars"):
+            variables.update(_load_role_vars(loader, ROLE / part / "main.yml"))
+        variables.update(ansible_facts={"architecture": "x86_64"}, ferrum_edge_config_dir="/etc/f")
+        variables.update(overrides)
+        # As the shared task passes it to its script.
+        text = Templar(loader=loader, variables=variables).template(trust_as_template("{{ ferrum_edge_service | to_json }}"))
+        return json.loads(text)
+
+    def test_the_document_counts_as_read_when_the_method_reads_it(self) -> None:
+        start = ["/etc/systemd/system/ferrum-edge.service", "/etc/f/ferrum-edge.env", "/etc/f/ferrum-edge.secrets.env"]
+        for method, mode, at_start, at_reload in (
+            ("binary", "file", "", "/etc/f/resources.yaml"),  # SIGHUP reads the path again
+            ("container", "file", "/etc/f/resources.yaml", ""),  # only a new container mounts the new file
+            ("binary", "database", "", ""),
+            ("container", "dp", "", ""),
+        ):
+            with self.subTest(method=method, mode=mode):
+                service = self.service(ferrum_edge_install_method=method, ferrum_edge_mode=mode)
+                self.assertEqual(service["start_files"], [*start, at_start])
+                self.assertEqual(service["reload_files"], [at_reload])
+                self.assertEqual(service["record"], "/etc/f/.bastion-service-edge.json")
+                self.assertEqual(bool(service["binary"]), method == "binary")
+                self.assertEqual(bool(service["image"]), method == "container")
+
+    @unittest.skipIf(shutil.which("ansible-playbook") is None, "ansible-playbook is not installed")
+    def test_it_is_reloaded_and_a_restart_takes_its_place(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="bastion-edge-reload-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tasks = _load(ROLE / "tasks" / "main.yml")
+        act = [t for t in tasks if "ferrum_host_outdated" in str(t.get("when"))]
+        self.assertEqual(len(act), 2)
+        handlers = _load(ROLE / "handlers" / "main.yml")
+        for handler in handlers:  # the role's handlers with their conditions; only what they run is replaced
+            state = handler.pop("ansible.builtin.systemd_service")["state"]
+            handler["ansible.builtin.debug"] = {"msg": f"HANDLER-{state}"}
+        playbook = tmp / "playbook.yml"
+        playbook.write_text(yaml.safe_dump(
+            [{"hosts": "localhost", "gather_facts": False, "tasks": act, "handlers": handlers}], sort_keys=False
+        ), encoding="utf-8")
+        env = dict(os.environ, ANSIBLE_LOCAL_TEMP=str(tmp / ".ansible"), ANSIBLE_NOCOLOR="1")
+        for restart, reload, expected in (
+            ([], ["it serves another document"], ["HANDLER-reloaded"]),
+            (["it runs another binary"], [], ["HANDLER-restarted"]),
+            (["it runs another binary"], ["it serves another document"], ["HANDLER-restarted"]),
+            ([], [], []),
+        ):
+            with self.subTest(restart=bool(restart), reload=bool(reload)):
+                facts = {"ferrum_host_outdated_reasons": restart, "ferrum_host_outdated_reload_reasons": reload}
+                out = subprocess.run(
+                    ["ansible-playbook", "-i", "localhost,", "-c", "local", str(playbook), "-e", json.dumps(facts)],
+                    capture_output=True, text=True, env=env, timeout=300, check=False,
+                )
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(re.findall(r"HANDLER-\w+", out.stdout), expected)
 
 
 if __name__ == "__main__":

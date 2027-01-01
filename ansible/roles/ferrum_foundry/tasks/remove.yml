@@ -17,6 +17,8 @@
     - /etc/systemd/system/ferrum-foundry.service
     - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
     - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+    - "{{ ferrum_foundry_service_record }}"
+    - "{{ ferrum_foundry_service_record }}.tmp" # a run that was killed while it wrote the record
 
 # Only the account and group the role creates (these names with these IDs): an installation from
 # before the dedicated account, or an unrelated account of the same name, is left alone. Foundry
