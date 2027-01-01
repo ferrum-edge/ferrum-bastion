@@ -13,11 +13,11 @@ Required Notice: Copyright Ferrum Edge LLC (https://github.com/ferrum-edge)
 | Use | What you need |
 |---|---|
 | Personal, research, education, nonprofit evaluation | Nothing beyond the license terms of each product and of Bastion. |
-| Use in a for-profit company's infrastructure, a paid product, or a hosted service | A commercial license from Ferrum Edge LLC covering the PolyForm-licensed Ferrum products you deploy **and** Bastion. |
+| Use in a for-profit company's infrastructure, a paid product, or a hosted service | A commercial license from Ferrum Edge LLC covering the PolyForm-licensed Ferrum products you use **and** Bastion. |
 
-Ferrum Alloy and Ferrum Anvil are Apache-2.0 after their 1.7.0 releases, so those releases need no
-commercial license. Releases up to and including 1.7.0, which the current suites pin, are PolyForm
-Noncommercial.
+Ferrum Alloy and Ferrum Anvil are Apache-2.0 on `main` and in every release after 1.7.0, so those need
+no commercial license. Releases up to and including 1.7.0, which are the ones the suites pin, are
+PolyForm Noncommercial: using them commercially, for example running Anvil in your CI, needs one.
 
 No Ferrum product implements license keys or activation (verified in each product's source,
 2026-12-06), so Bastion has no license-key configuration and never collects, transmits or exposes a

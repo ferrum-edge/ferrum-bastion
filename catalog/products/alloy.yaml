@@ -6,8 +6,9 @@ metadata:
   id: alloy
   name: Ferrum Alloy
   repository: https://github.com/ferrum-edge/ferrum-alloy
-  # The license of the versions below. Releases after 1.7.0 are Apache-2.0: change this value when
-  # a suite pins one, not before, because it is part of every suite's digest and makes locks stale.
+  # The license of 1.7.0 and earlier. Later releases are Apache-2.0. Do not change this value: it is
+  # part of the digest of every suite that pins this product, so a change makes existing locks stale.
+  # Record the license of a later release in its entry under `versions`.
   license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
 spec:
   role: application-toolkit
