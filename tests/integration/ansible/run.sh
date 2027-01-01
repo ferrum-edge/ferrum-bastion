@@ -1669,7 +1669,7 @@ sleep 2 # the start is known to the second
 in_target sh -c 'cat /root/ferrum-edge.env >/etc/ferrum/ferrum-edge.env'
 repaired site-outdated-settings '/etc/ferrum/ferrum-edge.env was written after it started'
 settled outdated-again
-record "an Edge left on the previous binary or settings: refused by verify.yml, restarted by site.yml (then changed=0)" \
+record "an Edge left on the previous binary (refused by verify.yml) or settings: restarted by site.yml (then changed=0)" \
   pass "$play_seconds"
 # The settings again, but the time of the file says nothing (issue #173): the last complete deploy had
 # others, and the one that ended early wrote the role's with an old time.
@@ -1686,7 +1686,7 @@ play drift-backdated 0 drift.yml --check --diff
 [[ "$play_changed" == "2" ]] || die "drift.yml changed=$play_changed, expected the missed restart"
 [[ "$(edge_pid)" == "$pid_before" ]] || die "drift.yml restarted Edge"
 repaired site-backdated '/etc/ferrum/ferrum-edge.env changed since it started'
-settled backdated
+settled after-backdated
 record "an Edge left on the previous settings while the file has an old time: refused by verify.yml, reported by drift.yml, restarted by site.yml (then changed=0)" \
   pass "$play_seconds"
 # Somebody restarts Edge, and nothing else changed: no second restart.
@@ -1728,6 +1728,35 @@ settled no-record "${new_document[@]}"
 [[ "$(in_target stat -c '%a %U %G' "$service_record")" == "600 root root" ]] || die "site.yml did not write the record again"
 settled new-record "${new_document[@]}"
 record "a current Edge without a record: verify.yml passes, site.yml writes the record and does not restart or reload it (changed=0)" \
+  pass "$play_seconds"
+# Another run replaces the document after Edge has read this run's and before this run has ended: here
+# the health check's first request does. This run must not record that Edge has read the other one.
+in_target cp -p /etc/ferrum/resources.yaml /root/resources.other.yaml
+docker exec --detach "$container" python3 -c '
+import http.server, os
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        os.replace("/root/resources.other.yaml", "/etc/ferrum/resources.yaml")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"{\"ready\": true}")
+http.server.HTTPServer(("127.0.0.1", 18999), Health).handle_request()'
+play site-overtaken fail site.yml -e ferrum_edge_health_url=http://127.0.0.1:18999/health
+reported site-overtaken 'Changed while this run restarted or reloaded ferrum-edge.service: /etc/ferrum/resources.yaml. Deploy again.' \
+  || die "site.yml did not refuse a document that another run installed meanwhile"
+route_is 404 "Edge does not serve the document of the run that reloaded it"
+play verify-overtaken fail verify.yml
+reported verify-overtaken 'Deploy again; that reloads it.' || die "verify.yml did not refuse an Edge that has not read the installed document"
+pid_before=$(edge_pid)
+play site-read-again 0 site.yml "${new_document[@]}"
+reported site-read-again '/etc/ferrum/resources.yaml may have changed since its last start or reload; reloading it' \
+  || die "site.yml did not report the document that Edge has not read"
+[[ "$play_changed" == "2" ]] || die "site.yml changed=$play_changed, expected only the reload"
+[[ "$(edge_pid)" == "$pid_before" ]] || die "site.yml restarted Edge instead of reloading it"
+route_is 502 "the document that another run installed was not loaded"
+settled after-overtaken "${new_document[@]}"
+record "another run replaces the resources document while site.yml waits for Edge: site.yml fails, verify.yml refuses Edge, the next site.yml reloads it (then changed=0)" \
   pass "$play_seconds"
 play site-empty-document 0 site.yml
 route_is 404 "the empty document was not loaded"

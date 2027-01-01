@@ -77,11 +77,20 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    before any host play.
 5. Drift: an env file edited on the host is reported by `drift.yml` (host untouched) and repaired
    by `site.yml`. Then Edge is left as by a run that ended before the restart or the reload: the
-   installed files are right, and the process still has the previous binary, settings (also with an old
-   time on the file) or resources document (also without the service record). `verify.yml` refuses it,
-   `drift.yml` reports it and leaves Edge alone, `site.yml` restarts it, or reloads it for the document
-   (same PID), and the next `site.yml` is `changed=0`. An Edge that somebody restarted, or whose service
-   record was deleted, is not restarted or reloaded.
+   installed files are right, and the process still has something older. What is checked:
+
+   | Edge still has the previous | `verify.yml` refuses it | `drift.yml` reports it | `site.yml` repairs it |
+   |---|---|---|---|
+   | binary | yes | not run | restart |
+   | settings | not run | not run | restart |
+   | settings, with an old time on the file | yes | yes, Edge left alone | restart |
+   | resources document | yes | yes, Edge left alone | reload, same PID |
+   | resources document, without a service record | yes | not run | not run |
+
+   The next `site.yml` is `changed=0`; for the first two rows that is checked once, after both.
+   An Edge that somebody restarted, or whose service record was deleted, is not restarted or reloaded
+   (`verify.yml` passes, `site.yml` is `changed=0`). A `site.yml` during which the document is replaced
+   after Edge has read it fails, `verify.yml` refuses that Edge, and the next `site.yml` reloads it.
 6. Resources: a document with a broken integrity seal is refused by `ferrum-edge validate` and the
    live file stays; a valid document is installed and applied by SIGHUP (same PID; the new route
    answers 502 from a closed backend instead of 404).
@@ -142,7 +151,7 @@ were checked on a VM (they need root), the fixture mount table stands in for the
 ## What is proven, and what is not
 
 Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:
-2027-01-01T19:36:46Z with Edge 1.7.0, PASS, 67 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
+2027-01-01T21:36:11Z with Edge 1.7.0, PASS, 68 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
 ansible-lint 26.11.1):
 
 - `ferrum_host` and `ferrum_edge` (binary method, file mode) on Ubuntu 24.04 arm64: converge,
