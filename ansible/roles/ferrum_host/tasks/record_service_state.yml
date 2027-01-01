@@ -9,8 +9,9 @@
 # outdated. So a run that ends anywhere costs at most one restart or reload too many, and never leaves
 # an old process unnoticed. Without a record of this process the time of a file decides.
 # The record also keeps, as "prepared", what the last run had installed when it was about to restart or
-# reload. Only that can be recorded as read afterwards: another run or a person may change a file
-# while the service starts.
+# reload. Only that can be recorded as read afterwards, and only by the same run: another run or a
+# person may change a file while the service starts. "others" are the files of which a run that did not
+# end had installed yet another version. systemd may have that unit loaded, so the service is restarted.
 # Nothing secret leaves the script: it prints only reasons with paths.
 # Two runs on one host (the CLI's lock is on the operator's machine) write in turns. Their empty lock
 # file in /run is for root only and stays until the next boot. A lock on the directory of the record
@@ -27,11 +28,12 @@
 #     seed: before the role changes a file. Binds the record to the running process, or writes the
 #           first one. Keeps the digest of a file that is already another one than the process read,
 #           also of a file that this mode or install method does not use.
-#     prepare: after the last change and before the check and the handlers. Notes what is installed.
+#     prepare: after the last change and before the check and the handlers. Notes what is installed, and
+#              keeps the identifier of this note for the run's 'commit' (ferrum_host_prepared_run).
 #     check: read-only, for outdated_service.yml. Prints why the service needs a restart or a reload.
 #     commit: after the restart or reload, the start and the health gate. Records what 'prepare' noted.
-#             Fails when the service does not run, still runs with an earlier file, or a file is no
-#             longer the one that 'prepare' noted.
+#             Fails when the service does not run, still runs with an earlier file, a file is no longer
+#             the one that 'prepare' noted, or the note is another run's.
 - name: "Look at what the running service was started with: {{ ferrum_host_state_mode }}"
   ansible.builtin.command:
     argv:
@@ -40,7 +42,7 @@
       - -c
       - |
         import contextlib, datetime, fcntl, filecmp, hashlib, hmac, json, os, stat, subprocess, sys, time
-        mode, service = sys.argv[1], json.loads(sys.argv[2])
+        mode, service, run = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
         unit, record_path = service["unit"], service["record"]
         start_files = [p for p in service["start_files"] if p]
         reload_files = [p for p in service["reload_files"] if p]
@@ -79,13 +81,9 @@
                         restart.append(f"it runs another image than {image}")
         except (FileNotFoundError, ProcessLookupError):
             pid = 0  # It ended meanwhile.
-        if not pid and mode != "prepare":
-            if mode == "commit":
-                sys.exit(f"{unit} does not run.")
-            if mode == "check":
-                # What starts next reads the installed files, but with the unit that systemd has loaded:
-                # between two automatic starts that can still be the earlier one.
-                print(json.dumps({"restart": [unit_reason] if unit_changed else [], "reload": []}))
+        if not pid and mode == "commit":
+            sys.exit(f"{unit} does not run.")
+        if not pid and mode == "seed":
             sys.exit(0)
 
 
@@ -119,8 +117,10 @@
             with os.fdopen(fd, encoding="utf-8") as fh:
                 try:
                     content = json.load(fh)
-                    dict(content["files"]), dict(content["prepared"]["files"]), dict(content["prepared"]["times"])
-                    if content["version"] == 1 and len(bytes.fromhex(content["hmacKey"])) == 32:
+                    noted = content["prepared"]
+                    if (content["version"] == 1 and len(bytes.fromhex(content["hmacKey"])) == 32
+                            and all(isinstance(m, dict) for m in (content["files"], noted["files"], noted["times"]))
+                            and isinstance(noted["others"], list)):
                         return content
                 except (ValueError, KeyError, TypeError):
                     pass
@@ -129,7 +129,7 @@
 
         record = read_record()
         files = record.get("files", {})
-        prepared = record.get("prepared", {"files": {}, "times": {}})
+        prepared = record.get("prepared", {"files": {}, "times": {}, "others": []})
         key = bytes.fromhex(record["hmacKey"]) if record else os.urandom(32)
         # The running process and its last change of state, which a reload is.
         load = {"invocationId": state.get("InvocationID", ""), "mainPid": pid,
@@ -171,17 +171,22 @@
             return unit_changed and os.path.basename(path) == unit
 
 
+        def is_only_version(path):
+            """Whether the record knows no other version: neither read before nor installed by a run that did not end."""
+            now = digest(path)
+            return path not in prepared["others"] and files.get(path, now) == now == prepared["files"].get(path, now)
+
+
         def read_by_process(path):
             """The digest of what the process read of the file last, or None when that is not certain."""
             if is_changed_unit(path):
                 return None
+            if os.path.basename(path) == unit and path in prepared["others"]:
+                return None  # Another run may be about to start the service with the unit it has loaded.
             if reads[path][0] and path in files:
                 return files[path]
-            # A process that the record does not know: what it was before, what a run that did not end
-            # had installed and the file's time must all agree.
-            now = digest(path)
-            known = {files.get(path, now), prepared["files"].get(path, now)}
-            return now if known == {now} and not written_after(path) else None
+            # A process that the record does not know.
+            return digest(path) if is_only_version(path) and not written_after(path) else None
 
 
         def reasons(paths, event):
@@ -216,7 +221,13 @@
             os.close(directory)
 
 
-        if mode == "check":
+        if mode == "check" and not pid:
+            # What starts next reads the installed files, but the unit that systemd has loaded: between two
+            # automatic starts that can be an earlier one. systemd does not notice a new unit with an old time.
+            earlier = [f"systemd may still have an earlier {p} loaded" for p in start_files
+                       if os.path.basename(p) == unit and not is_only_version(p)]
+            print(json.dumps({"restart": [unit_reason] if unit_changed else earlier, "reload": []}))
+        elif mode == "check":
             restart += reasons(start_files, "it started")
             # A restart loads these files too.
             reload = [] if restart else list(reasons(reload_files, "its last start or reload"))
@@ -225,10 +236,19 @@
             # 'prepare' too: another run's note, which it replaces, can be all that shows what the process read.
             changes = {**load, "files": {p: read_by_process(p) for p in reads}} if pid else {}
             if mode == "prepare":
-                changes["prepared"] = {**load, "files": {p: digest(p) for p in current_files},
-                                       "times": {p: written(p) for p in current_files}}
+                # A run that did not end installed another version than both the recorded and the present one:
+                # systemd may have loaded that unit. Remembered until a run is complete.
+                others = {p for p, was in prepared["files"].items() if was not in (files.get(p), digest(p))}
+                changes["prepared"] = {**load, "run": os.urandom(16).hex(),
+                                       "files": {p: digest(p) for p in current_files},
+                                       "times": {p: written(p) for p in current_files},
+                                       "others": sorted(others.union(prepared["others"]))}
+                print(changes["prepared"]["run"])
             write_record(**changes)
         elif mode == "commit":
+            if prepared.get("run") != run:
+                # systemd or the service can have read this run's files, or the other's.
+                sys.exit(f"Another run worked on {unit} while this run restarted or reloaded it. Deploy again.")
             installed = {p: digest(p) for p in current_files}
             # By time too: it can be changed back already, after the process has read the other version.
             changed = [p for p in current_files
@@ -242,14 +262,21 @@
                        if is_changed_unit(p) or (kept[p] and read_by_process(p) != installed[p])]
             if earlier:
                 sys.exit(f"{unit} still runs with an earlier {', '.join(earlier)}. Deploy again.")
-            write_record(**load, files=installed)
+            write_record(**load, files=installed, prepared={**prepared, "others": []})
         else:
             sys.exit(f"Unknown mode {mode}")
       - "{{ ferrum_host_state_mode }}"
       - "{{ ferrum_host_service | to_json }}"
+      - "{{ ferrum_host_prepared_run | default('') }}"
     chdir: /
   register: ferrum_host_service_state
   changed_when: false
   # Check mode writes nothing, but reports what a deployment would restart or reload.
   check_mode: false
   when: ferrum_host_state_mode == 'check' or not ansible_check_mode
+
+# For this run's 'commit', which comes before another product's 'prepare'.
+- name: Keep the identifier of this run's note
+  ansible.builtin.set_fact:
+    ferrum_host_prepared_run: "{{ ferrum_host_service_state.stdout }}"
+  when: ferrum_host_state_mode == 'prepare' and not ansible_check_mode

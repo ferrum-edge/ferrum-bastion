@@ -74,6 +74,7 @@ class RunningService(unittest.TestCase):
         for path in self.files:
             self.write(path, "first")
         self.process = None
+        self.prepared_run = ""
         self.read: dict[Path, str] = {}
         self.restart()
         self.addCleanup(self.stop)
@@ -122,6 +123,7 @@ class RunningService(unittest.TestCase):
             "image": image, "start_files": [*map(str, self.start_files), ""], "reload_files": [*map(str, self.reload_files), ""],
         }
         show = "".join(f"{name}={value}\n" for name, value in self.show.items())
+        run = self.prepared_run if mode == "commit" else ""
         out = io.StringIO()
         real_open, locks = os.open, []
 
@@ -135,7 +137,7 @@ class RunningService(unittest.TestCase):
             contextlib.ExitStack() as at_exit,
             mock.patch.object(os, "open", open_here),
             mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout=show)),
-            mock.patch.object(sys, "argv", ["-c", mode, json.dumps(service)]),
+            mock.patch.object(sys, "argv", ["-c", mode, json.dumps(service), run]),
             contextlib.redirect_stdout(out),
         ):
             at_exit.callback(lambda: [os.close(fd) for fd in locks])  # as at the end of the process
@@ -144,6 +146,8 @@ class RunningService(unittest.TestCase):
             except SystemExit as end:
                 if end.code:
                     raise
+        if mode == "prepare":
+            self.prepared_run = out.getvalue().strip()
         return out.getvalue()
 
     def check(self, image: str = "") -> dict[str, list[str]]:
@@ -338,6 +342,9 @@ class WithARecord(RunningService):
                     self.run_script("commit")
                 self.assertEqual(self.record.read_text(encoding="utf-8"), before)
                 self.write(path, "first")
+                self.run_script("prepare")
+                self.restart()
+                self.run_script("commit")
 
     def test_commit_refuses_a_file_that_changed_while_the_service_restarted_or_reloaded(self) -> None:
         # Another run, or a person, replaced it after the service had read this run's.
@@ -365,6 +372,53 @@ class WithARecord(RunningService):
                 self.run_script("commit")
                 self.assertCurrent()
 
+    def test_commit_refuses_the_note_of_another_run(self) -> None:
+        self.write(self.env, "second")
+        self.run_script("prepare")
+        this = self.prepared_run
+        self.restart()
+        self.write(self.env, "third")
+        self.run_script("prepare")
+        other = self.prepared_run
+        self.restart()
+        for run in (this, ""):
+            self.prepared_run = run
+            with self.assertRaisesRegex(
+                SystemExit, "^Another run worked on ferrum-edge.service while this run restarted or reloaded it. Deploy again.$"
+            ):
+                self.run_script("commit")
+        self.prepared_run = other
+        self.run_script("commit")
+        self.assertCurrent()
+
+    def test_a_unit_that_only_a_replaced_note_knew_counts_until_a_run_is_complete(self) -> None:
+        # A run installed another unit and did not end, and the next ones put the recorded unit back.
+        # systemd may still have the other one loaded.
+        running = dict(self.show)
+        for show, reason in (
+            (running, f"{self.unit} may have changed since it started"),
+            (running | {"MainPID": 0, "InvocationID": ""}, f"systemd may still have an earlier {self.unit} loaded"),
+        ):
+            with self.subTest(reason):
+                self.show = dict(show)
+                for text in ("second", "first", "first"):
+                    self.write(self.unit, text)
+                    self.run_script("prepare")
+                self.assertEqual(self.reasons(), [reason])
+                self.show = dict(running)
+                self.restart()
+                self.run_script("commit")
+                self.restart()
+                self.assertCurrent()
+
+    def test_another_unit_than_the_recorded_one_between_two_automatic_starts(self) -> None:
+        # ansible-core before 2.17.5 keeps the old time on a file it replaces, and systemd compares times.
+        self.show |= {"MainPID": 0, "InvocationID": ""}
+        self.write(self.env, "second")  # the next start reads it
+        self.assertCurrent()
+        self.write(self.unit, "second")
+        self.assertEqual(self.reasons(), [f"systemd may still have an earlier {self.unit} loaded"])
+
     def test_a_first_start_records_what_was_prepared(self) -> None:
         self.record.unlink()
         running = self.show
@@ -373,6 +427,7 @@ class WithARecord(RunningService):
         self.assertFalse(self.record.exists())
         self.run_script("prepare")
         self.assertEqual(self.recorded()["files"], {})
+        self.assertCurrent()
         self.show = running
         self.run_script("commit")
         self.assertEqual(set(self.recorded()["files"]), set(map(str, self.files)))
@@ -413,7 +468,7 @@ class WithARecord(RunningService):
     def test_commit_does_not_rewrite_an_unchanged_record(self) -> None:
         self.run_script("prepare")
         before = self.record.stat()
-        for mode in ("commit", "seed", "prepare", "commit"):
+        for mode in ("commit", "seed"):
             self.run_script(mode)
         self.assertEqual((self.record.stat().st_ino, self.record.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
 
@@ -432,7 +487,7 @@ class RecordFile(RunningService):
             set(content),
             {"version", "unit", "invocationId", "mainPid", "stateChange", "hmacKey", "files", "prepared"},
         )
-        self.assertEqual(set(content["prepared"]), {"invocationId", "mainPid", "stateChange", "files", "times"})
+        self.assertEqual(set(content["prepared"]), {"run", "invocationId", "mainPid", "stateChange", "files", "times", "others"})
         self.assertRegex(content["hmacKey"], "^[0-9a-f]{64}$")
         plain = {hashlib.sha256(path.read_bytes()).hexdigest() for path in self.files}
         for path in self.files:
@@ -503,13 +558,17 @@ class RecordFile(RunningService):
     def test_content_of_another_version_counts_as_no_record(self) -> None:
         self.run_script("seed")
         good = self.recorded()
-        for bad in ("", "[]", "{}", json.dumps(good | {"version": 2}), json.dumps(good | {"hmacKey": "00"}), json.dumps(good | {"files": 1}),
-                    json.dumps(good | {"prepared": None})):
-            with self.subTest(bad[:20]):
-                self.record.write_text(bad, encoding="utf-8")
+        bad = {text: text for text in ("", "[]", "{}")}
+        for change in ({"version": 2}, {"hmacKey": "00"}, {"files": []}, {"prepared": None},
+                       *({"prepared": good["prepared"] | part} for part in ({"files": []}, {"times": []}, {"others": None}))):
+            bad[f"{change}"] = json.dumps(good | change)
+        for name, content in bad.items():
+            with self.subTest(name):
+                self.record.write_text(content, encoding="utf-8")
                 self.assertCurrent()
                 self.run_script("seed")
                 self.assertEqual(self.recorded()["version"], 1)
+                self.assertNotEqual(self.recorded()["hmacKey"], good["hmacKey"])
                 self.assertCurrent()
 
 
@@ -539,8 +598,13 @@ class SimulatedRuns(RunningService):
         elif name == "apply":
             if run["action"]:
                 getattr(self, run["action"])()
+        elif name == "commit":
+            self.prepared_run = run["prepared_run"]
+            self.run_script(name)
         else:
             self.run_script(name)
+            if name == "prepare":
+                run["prepared_run"] = self.prepared_run
 
     def deploy(self, path: Path, text: str, last: str = "commit") -> str | None:
         """One run up to this step. What it did with the service."""
@@ -580,13 +644,15 @@ class Interruptions(SimulatedRuns):
     def test_after_one_run_that_ended_early(self) -> None:
         for path in self.files:
             act = "reload" if path == self.resources else "restart"
+            # systemd may have loaded the "second" unit. The task that puts "first" back restarts for it anyway.
+            loaded = act if path == self.unit else None
             # After each step of a run that installs "second": what the next run does to install it again,
             # and what it does to go back to "first".
             for last, again, back in (
                 ("seed", act, None),
                 ("write", act, None),
-                ("prepare", act, None),
-                ("check", act, None),
+                ("prepare", act, loaded),
+                ("check", act, loaded),
                 ("apply", act, act),  # again: not needed, but the run did not record that it restarted
                 ("commit", None, act),
             ):
@@ -611,7 +677,9 @@ class Interruptions(SimulatedRuns):
                 self.cut_off(path, text, second)
                 needed = self.read[path] != f"KEY={SECRET}-{text}\n"
                 act = "reload" if path == self.resources else "restart"
-                expected = act if needed or self.unsure else None
+                # Only a complete run shows that systemd does not have the unit loaded that the first one installed.
+                loaded = path == self.unit and text == "first" and first in ("prepare", "check") and second != "commit"
+                expected = act if needed or self.unsure or loaded else None
                 self.assertEqual([self.deploy(path, text), self.deploy(path, text)], [expected, None])
                 self.assertEqual(self.read[path], self.content(path))
                 self.assertCurrent()
@@ -620,23 +688,52 @@ class Interruptions(SimulatedRuns):
 class TwoRunsAtOnce(SimulatedRuns):
     """Nothing keeps two runs off one host: the CLI's lock is on the operator's machine."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.loaded = ""  # the unit that systemd has loaded
+
     def snapshot(self):
         return (
             {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (*self.files, self.record) if p.exists()},
-            dict(self.show), dict(self.read),
+            dict(self.show), dict(self.read), self.loaded,
         )
 
     def restore(self, snapshot) -> None:
         for path, (content, at) in snapshot[0].items():
             path.write_bytes(content)
             os.utime(path, ns=(at, at))
-        self.show, self.read = dict(snapshot[1]), dict(snapshot[2])
+        self.show, self.read, self.loaded = dict(snapshot[1]), dict(snapshot[2]), snapshot[3]
+
+    def step(self, run: dict, name: str) -> None:
+        if name not in ("load", "stop", "start"):
+            super().step(run, name)
+        elif name == "load":  # the manager, by the handler or by the task that enables the service
+            if run["action"] or "start" not in run["left"]:
+                self.loaded = self.content(self.unit)
+            if "start" not in run["left"]:
+                self.start()
+        elif run["action"] and name == "stop":
+            self.show |= {"MainPID": 0, "InvocationID": ""}
+        elif run["action"]:
+            self.start()
+
+    def start(self) -> None:
+        if not self.show["MainPID"]:
+            self.show["MainPID"] = self.process.pid
+            self.restart()
+            self.read[self.unit] = self.loaded
+
+    def assertUnitNoticed(self) -> None:
+        # Without a process it is the next one that systemd starts with the unit it has loaded.
+        runs = self.read[self.unit] if self.show["MainPID"] else self.loaded
+        if runs != self.content(self.unit):
+            self.assertNotEqual(self.check()["restart"], [])
 
     def explore(self, path: Path, runs: list[dict], done: list[str]) -> None:
         """Every order of the remaining steps, and an end after each of them."""
         self.states += 1
         with self.subTest(path.name, steps=" ".join(done)):
-            self.assertNoticed(path)
+            self.assertUnitNoticed() if path == self.unit else self.assertNoticed(path)
         before = self.snapshot()
         for i, run in enumerate(runs):
             if not run["left"]:
@@ -663,6 +760,26 @@ class TwoRunsAtOnce(SimulatedRuns):
                     {"name": "two", "path": path, "text": text, "action": None, "left": self.STEPS},
                 ], [])
                 self.assertGreater(self.states, 1000)
+
+    def test_a_unit_that_systemd_has_loaded_is_noticed_in_every_order(self) -> None:
+        # systemd can start the service with run one's unit after run two has installed its own. The units keep
+        # their old times, so systemd does not report that one is not loaded (NeedDaemonReload). Run two either
+        # ends before its restart, or is a whole one while run one waits for the service to stop.
+        steps = ("seed", "write", "prepare", "check", "load", "stop", "start", "load", "commit")
+        for text, (done, left) in itertools.product(("first", "third"), ((0, steps[:3]), (5, steps))):
+            self.record.unlink(missing_ok=True)
+            self.write(self.unit, "first")
+            self.restart()
+            self.loaded = self.content(self.unit)
+            self.deploy(self.unit, "first")
+            self.states = 0
+            one = {"name": "one", "path": self.unit, "text": "second", "action": None, "left": steps[done:]}
+            for name in steps[:done]:
+                self.step(one, name)
+            self.explore(self.unit, [
+                one, {"name": "two", "path": self.unit, "text": text, "action": None, "left": left},
+            ], [])
+            self.assertGreater(self.states, 500)
 
 
 class RolesUseTheCheck(unittest.TestCase):
@@ -753,7 +870,11 @@ class RolesUseTheCheck(unittest.TestCase):
                 self.assertIn("ansible.builtin.uri", main[commit[0] - 1])
 
     def test_check_mode_only_compares(self) -> None:
-        [task] = load(STATE)
+        [task, keep] = load(STATE)
+        # The identifier that 'prepare' prints reaches this run's 'commit'.
+        self.assertEqual(keep["when"], "ferrum_host_state_mode == 'prepare' and not ansible_check_mode")
+        self.assertEqual(keep["ansible.builtin.set_fact"], {"ferrum_host_prepared_run": "{{ ferrum_host_service_state.stdout }}"})
+        self.assertEqual(task["ansible.builtin.command"]["argv"][-1], "{{ ferrum_host_prepared_run | default('') }}")
         self.assertEqual(task["when"], "ferrum_host_state_mode == 'check' or not ansible_check_mode")
         self.assertIs(task["check_mode"], False)
         self.assertIs(task["changed_when"], False)
