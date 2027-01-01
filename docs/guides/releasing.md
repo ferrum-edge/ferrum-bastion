@@ -32,6 +32,11 @@ corrected last job included. The draft was verified, installed from and publishe
 ([run 52804890863](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52804890863)) passed, and the draft was verified,
 installed from and published as in step 5.
 
+1.7.0 followed on 2027-01-01 in the same way: the rehearsal
+([run 53076954292](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/53076954292)) ran before the last text corrections of the
+pull request, and the release workflow
+([run 53086049457](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/53086049457)) passed on the tag.
+
 ## 1. Prepare
 
 1. Set `version` in `cli/Cargo.toml` (and `Cargo.lock`), and move the changelog's `[Unreleased]` entries
