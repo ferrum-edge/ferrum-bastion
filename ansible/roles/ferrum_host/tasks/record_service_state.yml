@@ -42,7 +42,7 @@
       - -I
       - -c
       - |
-        import contextlib, datetime, fcntl, filecmp, hashlib, hmac, json, os, stat, subprocess, sys, time
+        import contextlib, datetime, fcntl, filecmp, functools, hashlib, hmac, json, os, stat, subprocess, sys, time
         mode, service, run = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
         unit, record_path = service["unit"], service["record"]
         start_files = [p for p in service["start_files"] if p]
@@ -121,7 +121,7 @@
                     noted = content["prepared"]
                     if (content["version"] == 1 and len(bytes.fromhex(content["hmacKey"])) == 32
                             and all(isinstance(m, dict) for m in (content["files"], noted["files"], noted["times"]))
-                            and isinstance(noted["others"], list)):
+                            and isinstance(noted["others"], list) and all(isinstance(p, str) for p in noted["others"])):
                         return content
                 except (ValueError, KeyError, TypeError):
                     pass
@@ -151,7 +151,9 @@
         reads.update({p: (same_process if p != service.get("document") else same_load, started) for p in start_files})
 
 
+        @functools.cache
         def digest(path):
+            """Read once: another run can replace the file between two reads. Take its time afterwards."""
             if not os.path.isfile(path):
                 return "missing"
             mac = hmac.new(key, os.fsencode(path) + b"\0", hashlib.sha256)

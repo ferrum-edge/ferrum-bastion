@@ -373,6 +373,25 @@ class WithARecord(RunningService):
                 self.run_script("commit")
                 self.assertCurrent()
 
+    def test_no_step_reads_a_file_twice(self) -> None:
+        # Another run can replace it between two reads, and the record must not mix both versions.
+        real_open, read = open, []
+
+        def count(path, *args, **kwargs):
+            read.append(str(path))
+            return real_open(path, *args, **kwargs)
+
+        for record in (False, True):
+            for mode in ("seed", "check", "prepare", "commit"):
+                with self.subTest(mode, record=record):
+                    if not record and mode != "commit":  # which needs the note of 'prepare'
+                        self.record.unlink(missing_ok=True)
+                    read.clear()
+                    with mock.patch("builtins.open", count):
+                        self.run_script(mode)
+                    for path in self.files:
+                        self.assertLessEqual(read.count(str(path)), 1, path)
+
     def test_commit_refuses_the_note_of_another_run(self) -> None:
         self.write(self.env, "second")
         self.run_script("prepare")
@@ -590,7 +609,8 @@ class RecordFile(RunningService):
         good = self.recorded()
         bad = {text: text for text in ("", "[]", "{}")}
         for change in ({"version": 2}, {"hmacKey": "00"}, {"files": []}, {"prepared": None},
-                       *({"prepared": good["prepared"] | part} for part in ({"files": []}, {"times": []}, {"others": None}))):
+                       *({"prepared": good["prepared"] | part} for part in ({"files": []}, {"times": []}, {"others": None},
+                                                             {"others": [[]]}))):
             bad[f"{change}"] = json.dumps(good | change)
         for name, content in bad.items():
             with self.subTest(name):

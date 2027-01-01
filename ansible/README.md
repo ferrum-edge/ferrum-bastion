@@ -194,8 +194,8 @@ installer per host: re-rendered user data no longer applies to it.
   The first run on a host writes the record and restarts nothing for it. If you delete it, the next
   run writes it again. A run that ends between the restart or reload and the update of the record costs
   one more restart or reload. A unit or drop-in with a new time and the same content costs one too.
-  A run fails if somebody changes one of the files, or another run works on the same service, after the
-  run has started to restart or reload it: the service may not have read what is installed. Deploy again.
+  A run fails if, while it restarts or reloads the service, one of the files changes or another run gets
+  ready to restart or reload it: the service may not have read what is installed. Deploy again.
   The time of a file decides only without a record (an earlier version's run was cut off, or the record
   was deleted), and when a file was changed and changed back and the service read it in between. Not
   noticed there: a file that was written within about a second of the start or reload, one that was

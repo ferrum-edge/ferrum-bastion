@@ -17,8 +17,8 @@ All notable changes to this project are documented here. The format follows
   For this, `deploy` keeps one file per service on the host, `/etc/ferrum/.bastion-service-<edge|foundry|nexus>.json`,
   which only root can read. It has a keyed digest of each file that the service was started with, and no secret value.
   The first `deploy` writes it and restarts nothing for it. `destroy` removes it.
-  A `deploy` now fails if somebody changes one of these files, or another `deploy` works on the same service, while it
-  restarts or reloads the service. Deploy again in that case.
+  A `deploy` now fails if, while it restarts or reloads the service, one of these files changes or another `deploy` gets
+  ready to restart or reload the same service. Deploy again in that case.
 
 ## [1.7.0] - 2027-01-01
 
