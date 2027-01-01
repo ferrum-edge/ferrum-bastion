@@ -1608,11 +1608,13 @@ wait_ready() {
   done
   die "$1: /health not 200"
 }
+# reported <log name> <text>: the play printed it. Ansible wraps a long message over several lines.
+reported() { tr -s '[:space:]' ' ' <"$work/$1.log" | grep -F -- "$2" >/dev/null; }
 repaired() { # repaired <log name> <reason>: site.yml restarts the outdated Edge and names the reason
   local before
   before=$(edge_pid)
   play "$1" 0 site.yml
-  grep -qF -- "$2" "$work/$1.log" || die "$1: site.yml did not report '$2'"
+  reported "$1" "$2" || die "$1: site.yml did not report '$2'"
   # The restart and its reason; the installed files were the right ones already.
   [[ "$play_changed" == "2" ]] || die "$1: site.yml changed=$play_changed, expected only the restart"
   [[ "$(edge_pid)" != "$before" ]] || die "$1: site.yml did not restart the outdated Edge"
@@ -1629,8 +1631,8 @@ in_target sh -ec '
 wait_ready "the previous binary"
 in_target mv -f /usr/local/bin/ferrum-edge.pinned /usr/local/bin/ferrum-edge
 play verify-outdated fail verify.yml
-grep -qF 'ferrum-edge.service is outdated: it runs another binary than /usr/local/bin/ferrum-edge' \
-  "$work/verify-outdated.log" || die "verify.yml did not refuse an Edge that runs another binary"
+reported verify-outdated 'ferrum-edge.service is outdated: it runs another binary than /usr/local/bin/ferrum-edge' \
+  || die "verify.yml did not refuse an Edge that runs another binary"
 repaired site-outdated-binary 'it runs another binary than /usr/local/bin/ferrum-edge'
 in_target cmp "/proc/$(edge_pid)/exe" /usr/local/bin/ferrum-edge || die "Edge does not run the installed binary"
 # The settings: Edge starts with others, then the role's are written back.
