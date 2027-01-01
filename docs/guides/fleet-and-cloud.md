@@ -171,8 +171,10 @@ Limits worth knowing before you plan a fleet:
 - VM targets have no Bastion-managed database (BST-3069, from `validate`). Database mode needs a
   referenced database with a `url` secret reference.
 - CI converges the binary install method in file mode. A second job converges Edge's container method in database mode,
-  Foundry and Nexus (on Docker); no run of it is recorded yet. Both use Ubuntu 24.04. Control plane, data plane, Foundry
-  and Nexus ran by hand on systemd containers ([record](../qualification/2027-01-01-suite-upgrade.md)).
+  Foundry and Nexus on Docker (first run
+  [2027-01-01](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/53193436430)). Both use Ubuntu 24.04.
+  Control plane, data plane, Foundry and Nexus ran by hand on systemd containers
+  ([record](../qualification/2027-01-01-suite-upgrade.md)).
   RHEL and the dynamic inventory examples are lint- and syntax-checked only (`ansible/README.md`).
 
 Rollouts across data centers use waves. The example's protected `production` environment rolls

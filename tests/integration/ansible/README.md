@@ -178,9 +178,10 @@ Results: `.work/containers/evidence/` has `RESULTS.md` and the redacted logs, in
 Not proven by this test: an installation of Docker by `ferrum_container_runtime`, Podman, an upgrade between
 releases, Edge's file mode with the container method, and a target reached over SSH.
 
-No CI run is recorded here yet. Before the first one, the test passed on 2027-01-01 with suite 2027.01.0 in a
-stand-in for the runner: a privileged Ubuntu 24.04 container with systemd and its own Docker, once 28.0.4 (the
-version on the runner image) and once 29.10.2 (linux/arm64, ansible-core 2.22.1).
+First CI run: [2027-01-01](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/53193436430), with suite
+2027.01.0. Before it, the test passed on 2027-01-01 in a stand-in for the runner: a privileged Ubuntu 24.04 container
+with systemd and its own Docker, once 28.0.4 (the version on the runner image) and once 29.10.2 (linux/arm64,
+ansible-core 2.22.1).
 
 ## What is proven, and what is not
 
