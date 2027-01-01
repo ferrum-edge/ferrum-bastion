@@ -120,5 +120,6 @@ release key `BFE08514FEC0E65A`). `.deb` and `.rpm` installs are never updated in
 (`docs/release.md:750`). Upstream has no administrative policy key that forces the update check off; if
 your organization manages versions centrally, leave the default and roll out new installers yourself.
 
-Licensing: PolyForm Noncommercial 1.0.0; commercial use needs a license from Ferrum Edge LLC
-(`LICENSE-COMMERCIAL.md` in every archive).
+Licensing: Anvil releases up to and including 1.7.0 are PolyForm Noncommercial 1.0.0; commercial use
+needs a license from Ferrum Edge LLC (`LICENSE-COMMERCIAL.md` in their archives). Later releases are
+Apache-2.0, and their archives have no `LICENSE-COMMERCIAL.md`.

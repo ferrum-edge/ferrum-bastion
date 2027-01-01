@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The licensing documents say that Ferrum Alloy and Ferrum Anvil are Apache-2.0 after their 1.7.0 releases. Bastion's
+  own license, the releases that the suites pin and existing locks do not change.
+
 ### Fixed
 
 - **VM targets: a deployment that was cut off could leave the old version running.** If `deploy` ended after it had
