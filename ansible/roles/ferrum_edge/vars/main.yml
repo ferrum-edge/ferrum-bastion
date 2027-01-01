@@ -14,7 +14,8 @@ ferrum_edge_expected_sha256: "{{ ferrum_edge_binary_sha256[ferrum_edge_arch] | d
 ferrum_edge_staged_binary: "{{ ferrum_edge_download_dir }}/ferrum-edge-{{ ferrum_edge_version }}-linux-{{ ferrum_edge_arch }}"
 # What the running service is compared with (ferrum_host's tasks/record_service_state.yml). The binary
 # reads the file-mode document again on SIGHUP. A container does not see a replaced document until it
-# is created again, so there the document counts as read at the start.
+# is created again, so there the document counts as read at the start. `document` names it whatever the
+# mode and install method are now: the process can be the one of an earlier method.
 ferrum_edge_service_record: "{{ ferrum_edge_config_dir }}/.bastion-service-edge.json"
 ferrum_edge_service:
   unit: ferrum-edge.service
@@ -26,6 +27,7 @@ ferrum_edge_service:
     - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
     - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
     - "{{ ferrum_edge_resources_path if (ferrum_edge_mode == 'file' and ferrum_edge_install_method == 'container') else '' }}"
+  document: "{{ ferrum_edge_resources_path }}"
   reload_files:
     - "{{ ferrum_edge_resources_path if (ferrum_edge_mode == 'file' and ferrum_edge_install_method == 'binary') else '' }}"
 # Variables the role owns in ferrum-edge.env (refused in ferrum_edge_env).

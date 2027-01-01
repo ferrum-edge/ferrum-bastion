@@ -22,6 +22,7 @@
 #     record: path of the record; a write goes through the same path with '.tmp' behind it
 #     start_files: the files the service reads only when it starts (unit, env files); '' is skipped
 #     reload_files: the files it reads again on a reload; '' is skipped
+#     document: the file that the service reads again on a reload with any of its install methods
 #     binary: the binary its main process must run (no container), or ''
 #     image: the image its main process, `docker run` or `podman run`, must name, or ''
 #   ferrum_host_state_mode:
@@ -141,12 +142,13 @@
 
 
         # Each file, whether the record is about the process that read it last, and when that was. A file
-        # that only another mode or install method uses may be of either kind: the stricter of both.
+        # that only another mode or install method uses may be of either kind: the stricter of both. So may
+        # the document when it is a start file: the process can still be the one of another method.
         same_process = bool(load["invocationId"]) and unchanged_since(record)
         same_load = same_process and unchanged_since(record, "stateChange")
         reads = {p: (same_load, started) for p in files}
         reads.update({p: (same_load, loaded) for p in reload_files})
-        reads.update({p: (same_process, started) for p in start_files})
+        reads.update({p: (same_process if p != service.get("document") else same_load, started) for p in start_files})
 
 
         def digest(path):

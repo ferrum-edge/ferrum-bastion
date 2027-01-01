@@ -1730,13 +1730,28 @@ settled new-record "${new_document[@]}"
 record "a current Edge without a record: verify.yml passes, site.yml writes the record and does not restart or reload it (changed=0)" \
   pass "$play_seconds"
 # Another run replaces the document after Edge has read this run's and before this run has ended: here
-# the health check's first request does. This run must not record that Edge has read the other one.
+# the health check's first request does, once Edge serves this run's document (it reloads in the
+# background). If that does not happen, nothing is replaced, and site.yml succeeds: the test fails.
+# This run must not record that Edge has read the other one.
 in_target cp -p /etc/ferrum/resources.yaml /root/resources.other.yaml
 docker exec --detach "$container" python3 -c '
-import http.server, os
+import http.server, os, time, urllib.error, urllib.request
+def route_is_gone():
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8000/bastion-it", timeout=2)
+    except urllib.error.HTTPError as e:
+        return e.code == 404
+    except OSError:
+        pass
+    return False
 class Health(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        os.replace("/root/resources.other.yaml", "/etc/ferrum/resources.yaml")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if route_is_gone():
+                os.replace("/root/resources.other.yaml", "/etc/ferrum/resources.yaml")
+                break
+            time.sleep(0.2)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()

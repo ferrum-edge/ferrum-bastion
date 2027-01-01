@@ -121,6 +121,7 @@ class RunningService(unittest.TestCase):
         service = {
             "unit": "ferrum-edge.service", "record": str(self.record), "binary": "" if image else str(self.binary),
             "image": image, "start_files": [*map(str, self.start_files), ""], "reload_files": [*map(str, self.reload_files), ""],
+            "document": str(self.resources),
         }
         show = "".join(f"{name}={value}\n" for name, value in self.show.items())
         run = self.prepared_run if mode == "commit" else ""
@@ -458,6 +459,27 @@ class WithARecord(RunningService):
         self.reload_files = [self.resources]
         self.assertEqual(self.reload_reasons(), [f"{self.resources} may have changed since its last start or reload"])
 
+    def test_a_reload_that_a_run_with_another_install_method_finds(self) -> None:
+        # A binary run ends between the reload and its commit. The next one installs the container, for which
+        # the document is a start file, puts the recorded document back and ends before it changes the unit.
+        self.write(self.resources, "second")
+        self.run_script("prepare")
+        self.reload()
+        self.start_files, self.reload_files = [*self.start_files, self.resources], []
+        self.run_script("seed")
+        self.write(self.resources, "first")
+        container = self.reasons()
+        self.start_files, self.reload_files = self.start_files[:-1], [self.resources]
+        self.assertEqual(self.reload_reasons(), [f"{self.resources} may have changed since its last start or reload"])
+        self.assertEqual(container, [f"{self.resources} may have changed since it started"])
+        # Another start file is not read on a reload: one by hand does not make it uncertain.
+        self.run_script("prepare")
+        self.reload()
+        self.run_script("commit")
+        self.write(self.env, "second")
+        self.reload()
+        self.assertEqual(self.reasons(), [f"{self.env} changed since it started"])
+
     def test_commit_refuses_a_service_that_does_not_run(self) -> None:
         self.stop()
         for pid in (self.process.pid, 0):
@@ -540,10 +562,18 @@ class RecordFile(RunningService):
         other = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, other)
         fcntl.flock(other, fcntl.LOCK_EX)
-        reader = threading.Thread(target=self.run_script, args=("check",), daemon=True)
+        found = []
+
+        def read() -> None:
+            try:
+                found.append(json.loads(self.run_script("check")))
+            except BaseException as error:  # a thread that fails does not fail the test
+                found.append(error)
+
+        reader = threading.Thread(target=read, daemon=True)
         reader.start()
         reader.join(30)
-        self.assertFalse(reader.is_alive())
+        self.assertEqual(found, [{"restart": [], "reload": []}])
         writer = threading.Thread(target=self.run_script, args=("seed",), daemon=True)
         writer.start()
         writer.join(0.5)

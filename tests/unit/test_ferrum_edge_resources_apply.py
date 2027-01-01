@@ -362,6 +362,7 @@ class MissedReload(unittest.TestCase):
                 service = self.service(ferrum_edge_install_method=method, ferrum_edge_mode=mode)
                 self.assertEqual(service["start_files"], [*start, at_start])
                 self.assertEqual(service["reload_files"], [at_reload])
+                self.assertEqual(service["document"], "/etc/f/resources.yaml")
                 self.assertEqual(service["record"], "/etc/f/.bastion-service-edge.json")
                 self.assertEqual(bool(service["binary"]), method == "binary")
                 self.assertEqual(bool(service["image"]), method == "container")
