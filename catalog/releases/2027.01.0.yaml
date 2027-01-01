@@ -72,7 +72,9 @@ spec:
       declares:
         edge: 1.7.0
       source: ferrum-migration@v1.7.0 README.md (prose, confirmed by the maintainer)
-  upgradeFrom: []
+  upgradeFrom: ["2026.12.3"]
+  upgradeEvidence:
+    "2026.12.3": "docs/qualification/2027-01-01-suite-upgrade.md"
   supportStatus: supported
   endOfSupport: null
   notes:

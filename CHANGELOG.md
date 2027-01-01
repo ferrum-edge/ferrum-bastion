@@ -21,8 +21,11 @@ New stacks start on suite `2027.01.0`, the 1.7.0 releases of the Ferrum products
   and deploy it. Every lock pins the Foundry and Nexus charts that Bastion maintains, and those changed, so the
   commands that need a lock refuse one written by 1.6.0 (exit 3). With `promotesFrom`, production accepts the new lock
   after staging deployed and verified it. On Kubernetes the next deployment restarts Foundry and Nexus, not PostgreSQL.
-- **An existing stack cannot move to suite `2027.01.0` yet.** `lock` refuses it (BST-2004); do not delete the lock to
-  get around that. Nobody has rehearsed this upgrade with Bastion. Stay on `2026.12.3`, which 1.7.0 supports.
+- **Moving a stack from suite `2026.12.3` to `2027.01.0` migrates no database.** Stop Nexus and back up both databases
+  together first all the same, and follow the [upgrade guide](docs/guides/upgrading.md#to-the-products-170-releases).
+  Going back to 1.6.0 works without a restore and keeps what was written since the upgrade. A stack can also stay on
+  `2026.12.3`, which 1.7.0 supports, but then its gateway does not get the fix above. One on `2026.12.2` moves to
+  `2026.12.3` first.
 - **Azure: apply, then reimage.** The unit that fetches Key Vault secrets has a fix, which reaches only instances that
   are provisioned anew. The next plan of an `azure-vmss-fleet` with `edge_secrets` shows a change of the scale set's
   model. Apply it first, then reimage the instances, one batch at a time
@@ -60,6 +63,9 @@ New stacks start on suite `2027.01.0`, the 1.7.0 releases of the Ferrum products
   `contracts-edge-1.7.0`. The older suites stay available.
 - The [upgrade guide](docs/guides/upgrading.md#to-the-products-170-releases) describes the move to the 1.7.0 products:
   what the AI plugins of Edge newly read, and the way back without a restore.
+- Suite 2027.01.0 upgrades in place from 2026.12.3. The upgrade and the recovery were rehearsed on Docker Compose, on a
+  one-node kind cluster and on two systemd containers as VM targets, not on real VMs, managed databases or in a cloud
+  ([record](docs/qualification/2027-01-01-suite-upgrade.md)).
 - Tests for the scripts of the pipeline templates (`bastion-plan.sh`, `bastion-deploy.sh`, `cluster-login.sh`), for the
   unit that fetches the Key Vault secrets of an Azure fleet, and for further failure cases of the CLI, the installer,
   the migration helpers and the GitForgeOps bootstrap.

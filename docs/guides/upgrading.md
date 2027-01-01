@@ -9,16 +9,14 @@ ADR-0012).
 The examples below write `<from>` for the suite the stack runs now and `<to>` for the suite it moves
 to, both `YYYY.MM.N` ids.
 
-**Three upgrade paths are offered, one suite at a time:**
+**Four upgrade paths are offered, one suite at a time:**
 
 | Path | Offered by | Database migrations | Rehearsed on |
 |---|---|---|---|
 | 2026.12.0 to 2026.12.1 | Bastion 1.5.0 | none | Docker Compose, one-node kind |
 | 2026.12.1 to 2026.12.2 | Bastion 1.5.0 | **[Edge and Nexus](#to-the-products-150-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
 | 2026.12.2 to 2026.12.3 | Bastion 1.6.0 | **[Nexus](#to-the-products-160-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
-
-**No path leads to `2027.01.0` yet**: nobody has rehearsed that upgrade. `lock` refuses it (BST-2004). Stay on
-2026.12.3, which Bastion 1.7.0 supports.
+| 2026.12.3 to 2027.01.0 | Bastion 1.7.0 | [none](#to-the-products-170-releases) | Docker Compose, one-node kind, two systemd containers as VM targets |
 
 Bastion 1.4.0 itself offers none: there `lock` refuses the first move (BST-2004), and the later suites are unknown. No
 path was rehearsed on real VMs, managed Kubernetes or managed databases ([what has been
@@ -779,7 +777,13 @@ and two systemd containers with a control plane and a data plane as separate tar
 migrated database. All stacks were put back from their backups, also after upgrades that were cut off. The
 [record](../qualification/2026-12-30-suite-upgrade.md) has the results and the limits.
 
-**The move from 2026.12.3 to 2027.01.0 has not been run.**
+**The move from 2026.12.3 to 2027.01.0 was rehearsed on 2026-12-31 and 2027-01-01**, on stacks that the published Bastion
+1.6.0 had deployed: Compose with Nexus on PostgreSQL and on SQLite, a one-node kind cluster, and two systemd containers
+with a control plane and a data plane as separate targets. No database migrated, so the first `deploy` went through. The
+stacks were put back without a restore, which kept the later changes, and from their backups, also after upgrades that
+were cut off. Compose with staging and production, and most of the cut-off upgrades, ran on the first day only, when the
+suite's entries for GitForgeOps, Migration and Anvil were still provisional; no deployed stack uses these three. The
+[record](../qualification/2027-01-01-suite-upgrade.md) has the results and the limits.
 
 **Not exercised:** real virtual machines (the two hosts were containers with systemd); managed Kubernetes, managed
 databases, and the cloud blueprints; control planes with data planes on Kubernetes or Compose; several hosts per
