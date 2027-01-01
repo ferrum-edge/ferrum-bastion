@@ -45,7 +45,8 @@ New stacks start on suite `@@SUITE@@`, the 1.7.0 releases of the Ferrum products
   [upgrade guide](docs/guides/upgrading.md#to-the-products-170-releases) first. Edge and Nexus have no database
   migration from 1.6.0.
 - **Nexus 1.7.0 gives up on an email after five attempts** that ended without a recorded outcome, and marks it `failed`.
-  1.6.0 retried it without limit. The first start does this also for emails that 1.6.0 left in the queue.
+  1.6.0 retried it without limit. Emails that 1.6.0 left in the queue after five attempts are marked too, each when its
+  next attempt is due and SMTP is configured.
 - **`ferrum-migrate` 1.7.0 refuses or reports settings that earlier versions lost without a word**, for example an NGINX
   `include`, so `integrations/migration/onboard.sh` stops there more often (exit 4). Some NGINX routes no longer pass
   WebSocket upgrades, and only the warning `nginx-websocket-unknown` in the report says so. Read the report also when

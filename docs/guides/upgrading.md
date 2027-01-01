@@ -295,8 +295,8 @@ Suite @@SUITE@@ has Edge and Nexus 1.7.0. This is a summary of what their docume
   hour by default). Upgrade data planes on targets of their own, which only VM control planes have, before that
   (section 5, step 3).
 - **Nexus marks an email as `failed`** when five attempts to send it ended without a recorded outcome, and does not send
-  it again by itself. The first start also does this for emails that 1.6.0 left in the queue. The Nexus guide has the
-  query that finds them.
+  it again by itself. Emails that 1.6.0 left in the queue after five attempts are marked too, each when its next attempt
+  is due and SMTP is configured. The Nexus guide has the query that finds them.
 - **No new settings, and the `FERRUM_*` defaults stay.**
 - **Going back to 1.6.0 works without a restore**, and keeps what was written since the upgrade: follow [Going
   back](#going-back), but leave out step 2. Always put both products back. Remove the path
