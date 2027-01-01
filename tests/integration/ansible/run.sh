@@ -1399,7 +1399,12 @@ assert "dev" not in b and "ino" not in b, b
 assert open("/var/lib/ferrum/.bastion-id").read().strip() == b["id"]
 ' || die "/etc/ferrum/bastion.json"
 [[ "$(http_code http://127.0.0.1:8000/bastion-it)" == "404" ]] || die "unexpected route before the resources change"
-record "site.yml first converge (unit active, /health ready, sha256 = catalog, unit = canonical, settings 0640 root:ferrum, secret settings 0600 root:root)" \
+service_record=/etc/ferrum/.bastion-service-edge.json
+[[ "$(in_target stat -c '%a %U %G %F' "$service_record")" == "600 root root regular file" ]] || die "the record of the running service: mode/owner"
+for value in "${secret_values[@]}"; do
+  ! in_target cat "$service_record" | grep -qF -- "$value" || die "a secret value appeared in $service_record"
+done
+record "site.yml first converge (unit active, /health ready, sha256 = catalog, unit = canonical, settings 0640 root:ferrum, secret settings 0600 root:root, service record 0600 root:root)" \
   "pass (changed=$play_changed)" "$play_seconds"
 
 # 2. Idempotency.
@@ -1597,9 +1602,9 @@ play site-3 0 site.yml
 in_target grep -q 'FERRUM_LOG_LEVEL="debug"' /etc/ferrum/ferrum-edge.env && die "site.yml did not repair drift"
 record "drift detected by drift.yml (changed=$play_changed), host untouched, repaired by site.yml" pass "$play_seconds"
 
-# 4b. A run that ended after it installed something and before the restart: the files are the pinned
-# ones, so no task changes, and Edge still runs with the previous ones. verify.yml refuses that, and
-# the next site.yml restarts Edge.
+# 4b. A run that ended after it installed something and before the restart or the reload: the files are
+# the pinned ones, so no task changes, and Edge still runs with the previous ones. verify.yml refuses
+# that, and the next site.yml restarts or reloads Edge.
 edge_pid() { in_target systemctl show -p MainPID --value ferrum-edge.service; }
 wait_ready() {
   for _ in $(seq 1 60); do
@@ -1607,6 +1612,15 @@ wait_ready() {
     sleep 0.5
   done
   die "$1: /health not 200"
+}
+route_is() { # route_is <HTTP status> <message>: of the route of resources.valid.yaml
+  local code
+  for _ in $(seq 1 20); do
+    code=$(http_code http://127.0.0.1:8000/bastion-it)
+    [[ "$code" == "$1" ]] && return 0
+    sleep 0.5
+  done
+  die "$2 (HTTP $code)"
 }
 # reported <log name> <text>: the play printed it. Ansible wraps a long message over several lines.
 reported() { tr -s '[:space:]' ' ' <"$work/$1.log" | grep -F -- "$2" >/dev/null; }
@@ -1618,6 +1632,16 @@ repaired() { # repaired <log name> <reason>: site.yml restarts the outdated Edge
   # The restart and its reason; the installed files were the right ones already.
   [[ "$play_changed" == "2" ]] || die "$1: site.yml changed=$play_changed, expected only the restart"
   [[ "$(edge_pid)" != "$before" ]] || die "$1: site.yml did not restart the outdated Edge"
+}
+# settled <name> [args...]: verify.yml passes, and site.yml changes nothing and leaves Edge running
+settled() {
+  local before name=$1
+  shift
+  before=$(edge_pid)
+  play "verify-$name" 0 verify.yml
+  play "site-$name" 0 site.yml "$@"
+  [[ "$play_changed" == "0" ]] || die "site-$name: site.yml changed=$play_changed"
+  [[ "$(edge_pid)" == "$before" ]] || die "site-$name: site.yml restarted an Edge that is current"
 }
 # The binary: one trailing byte makes it another file that still runs.
 # shellcheck disable=SC2016 # expanded in the target
@@ -1644,11 +1668,69 @@ wait_ready "the previous settings"
 sleep 2 # the start is known to the second
 in_target sh -c 'cat /root/ferrum-edge.env >/etc/ferrum/ferrum-edge.env'
 repaired site-outdated-settings '/etc/ferrum/ferrum-edge.env was written after it started'
-play site-outdated-again 0 site.yml
-[[ "$play_changed" == "0" ]] || die "site.yml changed=$play_changed after it restarted the outdated Edge"
-play verify-restarted 0 verify.yml
+settled outdated-again
 record "an Edge left on the previous binary or settings: refused by verify.yml, restarted by site.yml (then changed=0)" \
   pass "$play_seconds"
+# The settings again, but the time of the file says nothing (issue #173): the last complete deploy had
+# others, and the one that ended early wrote the role's with an old time.
+in_target cp -p /etc/ferrum/ferrum-edge.env /root/ferrum-edge.env
+play site-previous-settings 0 site.yml -e '{"ferrum_edge_env": {"FERRUM_LOG_LEVEL": "debug"}}'
+in_target sh -ec '
+  touch -d "1 hour ago" /root/ferrum-edge.env
+  mv -f /root/ferrum-edge.env /etc/ferrum/ferrum-edge.env'
+play verify-backdated fail verify.yml
+reported verify-backdated 'ferrum-edge.env changed since it started. Deploy again; that restarts it.' \
+  || die "verify.yml did not refuse an Edge with the previous settings"
+pid_before=$(edge_pid)
+play drift-backdated 0 drift.yml --check --diff
+[[ "$play_changed" == "2" ]] || die "drift.yml changed=$play_changed, expected the missed restart"
+[[ "$(edge_pid)" == "$pid_before" ]] || die "drift.yml restarted Edge"
+repaired site-backdated '/etc/ferrum/ferrum-edge.env changed since it started'
+settled backdated
+record "an Edge left on the previous settings while the file has an old time: refused by verify.yml, reported by drift.yml, restarted by site.yml (then changed=0)" \
+  pass "$play_seconds"
+# Somebody restarts Edge, and nothing else changed: no second restart.
+in_target systemctl restart ferrum-edge.service
+wait_ready "a restart by hand"
+settled restarted-by-hand
+record "an Edge that somebody restarted: verify.yml passes, site.yml does not restart it again (changed=0)" pass "$play_seconds"
+# The resources document (issue #171): in place, but Edge was not told to read it again.
+new_document=(-e "ferrum_edge_config_src=$work/resources.valid.yaml")
+docker exec --interactive "$container" sh -ec '
+  cat >/etc/ferrum/.resources.new
+  chown root:ferrum /etc/ferrum/.resources.new
+  chmod 0640 /etc/ferrum/.resources.new
+  mv -f /etc/ferrum/.resources.new /etc/ferrum/resources.yaml' <"$work/resources.valid.yaml"
+pid_before=$(edge_pid)
+missed='/etc/ferrum/resources.yaml was written after its last start or reload'
+play verify-missed-reload fail verify.yml
+reported verify-missed-reload "ferrum-edge.service is outdated: $missed. Deploy again; that reloads it." \
+  || die "verify.yml did not refuse an Edge that serves the previous document"
+# Without a record, as on a host that an earlier version deployed.
+in_target mv "$service_record" /root/service-record.json
+play verify-missed-reload-no-record fail verify.yml
+reported verify-missed-reload-no-record "$missed" || die "verify.yml needs the record to notice a missed reload"
+in_target mv /root/service-record.json "$service_record"
+play drift-missed-reload 0 drift.yml --check --diff "${new_document[@]}"
+[[ "$play_changed" == "2" ]] || die "drift.yml changed=$play_changed, expected the missed reload"
+[[ "$(http_code http://127.0.0.1:8000/bastion-it)" == "404" ]] || die "drift.yml reloaded Edge"
+play site-missed-reload 0 site.yml "${new_document[@]}"
+reported site-missed-reload "$missed; reloading it" || die "site.yml did not report the missed reload"
+[[ "$play_changed" == "2" ]] || die "site.yml changed=$play_changed, expected only the reload"
+[[ "$(edge_pid)" == "$pid_before" ]] || die "site.yml restarted Edge instead of reloading it"
+route_is 502 "the document was not loaded"
+settled reloaded "${new_document[@]}"
+record "an Edge left on the previous resources document: refused by verify.yml (also without a record), reported by drift.yml, reloaded by site.yml (same PID, then changed=0)" \
+  pass "$play_seconds"
+# A host without a record, as an earlier version left it: the first run only writes the record.
+in_target rm "$service_record"
+settled no-record "${new_document[@]}"
+[[ "$(in_target stat -c '%a %U %G' "$service_record")" == "600 root root" ]] || die "site.yml did not write the record again"
+settled new-record "${new_document[@]}"
+record "a current Edge without a record: verify.yml passes, site.yml writes the record and does not restart or reload it (changed=0)" \
+  pass "$play_seconds"
+play site-empty-document 0 site.yml
+route_is 404 "the empty document was not loaded"
 
 # 5. Resources document: validated before the swap, applied with SIGHUP (same PID).
 pid_before=$(in_target systemctl show -p MainPID --value ferrum-edge.service)
@@ -1663,13 +1745,7 @@ play site-resources 0 site.yml -e "ferrum_edge_config_src=$work/resources.valid.
 grep -q 'RUNNING HANDLER \[ferrum_edge : Reload ferrum-edge\]' "$work/site-resources.log" || die "reload handler did not run"
 pid_after=$(in_target systemctl show -p MainPID --value ferrum-edge.service)
 [[ "$pid_before" == "$pid_after" ]] || die "resources change restarted Edge ($pid_before -> $pid_after) instead of reloading"
-code=""
-for _ in $(seq 1 20); do
-  code=$(http_code http://127.0.0.1:8000/bastion-it)
-  [[ "$code" == "502" ]] && break
-  sleep 0.5
-done
-[[ "$code" == "502" ]] || die "new route not served after reload (HTTP $code)"
+route_is 502 "new route not served after reload"
 record "valid resources document installed and hot-reloaded (SIGHUP, same PID, new route answers 502 from closed backend)" \
   "pass (changed=$play_changed)" "$play_seconds"
 
@@ -1748,6 +1824,7 @@ in_target test -f /var/lib/unowned-shared/keep.txt || die "remove.yml deleted an
 in_target test -f /usr/local/bin/ferrum-edge || die "remove.yml mutated host despite mismatched dataDirs"
 in_target rm -rf /var/lib/unowned-shared
 record "remove.yml refuses changed ferrum_edge_state_dir before any mutation (unowned directory untouched)" pass "$play_seconds"
+in_target touch "$service_record.tmp" # as of a run that was killed while it wrote the record
 play remove-1 0 remove.yml -e bastion_remove_confirm=ansible
 for path in /usr/local/bin/ferrum-edge /etc/systemd/system/ferrum-edge.service /etc/ferrum \
   /etc/sysctl.d/90-ferrum-bastion.conf /etc/security/limits.d/90-ferrum-bastion.conf /var/cache/ferrum-bastion; do

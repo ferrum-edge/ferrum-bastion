@@ -76,9 +76,12 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
 4. `verify.yml`: `changed=0`. `drift.yml --check --diff`: `changed=0`; without `--check` it refuses
    before any host play.
 5. Drift: an env file edited on the host is reported by `drift.yml` (host untouched) and repaired
-   by `site.yml`. Then Edge is left as by a run that ended before the restart: the installed files
-   are right, and the process still has the previous binary or settings. `verify.yml` refuses
-   it (binary), `site.yml` restarts it each time, and the next `site.yml` is `changed=0`.
+   by `site.yml`. Then Edge is left as by a run that ended before the restart or the reload: the
+   installed files are right, and the process still has the previous binary, settings (also with an old
+   time on the file) or resources document (also without the service record). `verify.yml` refuses it,
+   `drift.yml` reports it and leaves Edge alone, `site.yml` restarts it, or reloads it for the document
+   (same PID), and the next `site.yml` is `changed=0`. An Edge that somebody restarted, or whose service
+   record was deleted, is not restarted or reloaded.
 6. Resources: a document with a broken integrity seal is refused by `ferrum-edge validate` and the
    live file stays; a valid document is installed and applied by SIGHUP (same PID; the new route
    answers 502 from a closed backend instead of 404).
@@ -139,12 +142,13 @@ were checked on a VM (they need root), the fixture mount table stands in for the
 ## What is proven, and what is not
 
 Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:
-2027-01-01T02:08:18Z with Edge 1.7.0, PASS, 62 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
+2027-01-01T19:36:46Z with Edge 1.7.0, PASS, 67 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
 ansible-lint 26.11.1):
 
 - `ferrum_host` and `ferrum_edge` (binary method, file mode) on Ubuntu 24.04 arm64: converge,
-  idempotency, verify, drift detection, validated resources swap with SIGHUP reload, upgrade
-  no-op with health gate, confirmed removal.
+  idempotency, verify, drift detection, restart or reload of an Edge that a cut-off run left on the
+  previous files, validated resources swap with SIGHUP reload, upgrade no-op with health gate,
+  confirmed removal.
 - Host ownership: a host whose `/etc/ferrum/bastion.json` names another stack is refused by
   `site.yml` (record kept, nothing changed) and by `remove.yml`; `-e bastion_adopt_host=true` takes
   it over and rewrites the record. A host without a record that holds an unrecorded install is
