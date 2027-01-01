@@ -30,7 +30,8 @@ check: catalog test-unit cli-test test-release lint security test-terraform ## E
 	@echo; echo "make check: everything that ran has passed."
 	@for tool in $(CHECK_TOOLS); do command -v "$$tool" >/dev/null 2>&1 || echo "  SKIPPED: $$tool is not installed; CI runs what needs it (STRICT=1 makes this an error)"; done
 	@echo "  Not part of make check, but of CI: test-ansible, e2e-compose, e2e-kind, e2e-cli-compose, e2e-cli-kind and"
-	@echo "  e2e-cli-kind-example (Docker), and zizmor over the workflows. In neither: test-foundry-oidc,"
+	@echo "  e2e-cli-kind-example (Docker), test-ansible-containers (only on a disposable GitHub-hosted runner), and"
+	@echo "  zizmor over the workflows. In neither: test-foundry-oidc,"
 	@echo "  tests/integration/{alloy,anvil,migration}, gitops/gitforgeops/tests and catalog-online (network)."
 
 .PHONY: catalog
@@ -136,6 +137,10 @@ test-release: cli-build ## Release tooling, packaged archives and the documented
 .PHONY: test-ansible
 test-ansible: ## Converge, drift, upgrade and remove against a systemd container (Docker required)
 	tests/integration/ansible/run.sh
+
+.PHONY: test-ansible-containers
+test-ansible-containers: ## Converge Foundry, Nexus and the Edge container ON THIS MACHINE; refuses outside a GitHub-hosted runner
+	tests/integration/ansible/containers.sh
 
 .PHONY: test-foundry-oidc
 test-foundry-oidc: ## Sign in through the Foundry chart's oauth2-proxy config with a test OIDC provider (Docker required)

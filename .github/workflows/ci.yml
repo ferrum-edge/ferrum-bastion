@@ -185,6 +185,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  ansible-containers:
+    name: Ansible with container services on the runner
+    # The runner itself is the target, with its systemd and Docker: an Ubuntu version that ansible/README.md lists.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Python tools
+        run: python -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+      - name: Converge, repair and remove Edge (container method), Foundry and Nexus
+        run: make test-ansible-containers
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ansible-containers-evidence
+          path: tests/integration/ansible/.work/containers/evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+
   e2e-compose:
     name: E2E Docker Compose (real containers)
     needs: [catalog, cli]
