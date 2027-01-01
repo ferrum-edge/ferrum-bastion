@@ -459,7 +459,7 @@ def write_stack(args: list[str]) -> None:
             "labels": {"purpose": "migration-evaluation", "source-platform": platform},
         },
         "spec": {
-            "suite": "2026.12.3",
+            "suite": "2027.01.0",
             "profile": "migration-evaluation",
             # Acceptance is onboarding step 6 (anvil or curl, --acceptance); Bastion's own verify
             # must not run it a second time or require Anvil when the operator chose curl.

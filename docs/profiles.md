@@ -132,7 +132,8 @@ Central or regional control planes (cp) with many data planes (dp) across region
 - **Evidence:**
   - static render only (cli/tests/golden/distributed-fleet); never deployed
 - **Limitations:**
-  - CP and every DP must run the identical build (1.6.0+configsync.r12): upgrades go CP first, then all DPs in one window.
+  - CP and every DP must run the identical Edge build: upgrades go CP first, then all DPs in one window.
+  - The stack's suite names that build. This is the one of the current suite (1.7.0+configsync.r12); a stack on an older suite has another.
   - A DP keeps no on-disk config cache: restarting a DP while its CP is unreachable leaves it empty and not ready.
   - Multi-namespace CPs require a trust bundle (FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH).
 

@@ -16,6 +16,89 @@ spec:
   deployable: true
   dependsOn: []
   versions:
+    - version: 1.7.0
+      tag: v1.7.0
+      commit: 4b510626b22ca87b3625f7d3db5a550a617899a8
+      released: '2026-12-31'
+      contracts: contracts-edge-1.7.0
+      buildIdentity: 1.7.0+configsync.r12
+      images:
+        - variant: default
+          repositories: [docker.io/ferrumedge/ferrum-edge, ghcr.io/ferrum-edge/ferrum-edge]
+          tag: v1.7.0
+          digest: sha256:e64576587891c0a674c8c998f2ad932443ecb86c7e76eb40bafa4fdc15c2da69
+          platforms: [linux/amd64, linux/arm64]
+          user: '65532'
+          base: gcr.io/distroless/cc-debian13:nonroot
+        - variant: ebpf
+          repositories: [docker.io/ferrumedge/ferrum-edge, ghcr.io/ferrum-edge/ferrum-edge]
+          tag: v1.7.0-ebpf
+          digest: sha256:5e0e0a5d0026e67088e24c5ea1097dcd0e8511da5b31821f4283cf4bf26703ee
+          platforms: [linux/amd64, linux/arm64]
+          user: '65532'
+        - variant: ebpf-tools
+          repositories: [docker.io/ferrumedge/ferrum-edge, ghcr.io/ferrum-edge/ferrum-edge]
+          tag: v1.7.0-ebpf-tools
+          digest: sha256:bff2d8e0041fd505517e654d9b9b492e776d848f9723d452345b0ffffd67375e
+          platforms: [linux/amd64, linux/arm64]
+          user: '0'
+      signature:
+        type: cosign-keyless
+        certificateIdentity: https://github.com/ferrum-edge/ferrum-edge/.github/workflows/release.yml@refs/tags/v1.7.0
+        certificateOidcIssuer: https://token.actions.githubusercontent.com
+        attestations: [slsaprovenance1, spdxjson]
+      binaries:
+        - os: linux
+          arch: x86_64
+          asset: ferrum-edge-linux-x86_64
+          sha256: 8b655baea9fca4e5af35c5af99b531b91877fe395a27661454aa7a1ead8e1c13
+        - os: linux
+          arch: aarch64
+          asset: ferrum-edge-linux-aarch64
+          sha256: 9f13078bf400dca811e57aa635936a7a2c2839964b8246fd30765ad0d9879039
+        - os: macos
+          arch: x86_64
+          asset: ferrum-edge-macos-x86_64
+          sha256: 8aa48dc2301cbe6da2e341b3957873a3a1272c22f093c8a031825d66141c3476
+        - os: macos
+          arch: aarch64
+          asset: ferrum-edge-macos-aarch64
+          sha256: 692e802c078af6df434297d77a924f474ac50f63c5a847b37dc2eb65528285d9
+        - os: windows
+          arch: x86_64
+          asset: ferrum-edge-windows-x86_64.exe
+          sha256: 5f13fd9651693a3514a847453d5fcfe843c2ca6b57f3da9d038f112d61d6826b
+      binaryReleaseUrl: https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.7.0/
+      charts:
+        - name: ferrum-gateway
+          version: 0.1.0
+          appVersion: 1.7.0
+          source:
+            git: https://github.com/ferrum-edge/ferrum-edge
+            ref: v1.7.0
+            path: charts/ferrum-gateway
+          vendoredPath: kubernetes/helm/vendor/ferrum-gateway-v1.7.0
+          published: false
+          digestPinning: tag-at-digest
+        - name: ferrum-mesh
+          version: 0.1.0
+          appVersion: 1.7.0
+          source:
+            git: https://github.com/ferrum-edge/ferrum-edge
+            ref: v1.7.0
+            path: charts/ferrum-mesh
+          vendoredPath: kubernetes/helm/vendor/ferrum-mesh-v1.7.0
+          published: false
+          digestPinning: tag-at-digest
+          prerequisites:
+            - Gateway API experimental CRDs v1.5.1
+            - Kubernetes >= 1.29 (native sidecars, preStop sleep)
+      migrations:
+        automaticIn: [database, cp]
+        explicit: FERRUM_MODE=migrate (FERRUM_MIGRATE_ACTION=up|status|config)
+        forwardOnly: true
+        rollback: restore-pre-upgrade-backup
+        from0x: rebuild-and-restore
     - version: 1.6.0
       tag: v1.6.0
       commit: 2c97e5870c91b6bef1e553496b6722a6fdb5f832

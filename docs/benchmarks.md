@@ -173,10 +173,11 @@ proxy, so Bastion does not run Anvil there.
   numbers come from a single-node kind cluster on an arm64 Mac. The CI workflow
   (`.github/workflows/ci.yml`) runs `make e2e-compose`, `make e2e-kind` and `make e2e-cli-kind`
   on amd64 Ubuntu runners, but no CI result is recorded in this repository.
-- **No upgrades between suite releases.** The catalog holds four suite releases, with three recorded
+- **No upgrades between suite releases.** The catalog holds five suite releases, with four recorded
   upgrades between them. The [first](qualification/2026-12-26-suite-upgrade.md) measured nothing. The
-  [second](qualification/2026-12-29-suite-upgrade.md) and the
-  [third](qualification/2026-12-30-suite-upgrade.md) note how long some `deploy` runs took with
+  [second](qualification/2026-12-29-suite-upgrade.md), the
+  [third](qualification/2026-12-30-suite-upgrade.md) and the
+  [fourth](qualification/2027-01-01-suite-upgrade.md) note how long some `deploy` runs took with
   small databases, but not how long migrations take on large ones, traffic during the upgrade or
   its downtime. There is no `upgrade` command.
 - **No full HTTP/3 request from a client outside the container network or cluster.** The QUIC

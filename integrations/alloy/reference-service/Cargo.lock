@@ -258,8 +258,8 @@ dependencies = [
 
 [[package]]
 name = "ferrum-alloy"
-version = "1.6.0"
-source = "git+https://github.com/ferrum-edge/ferrum-alloy?tag=v1.6.0#e3ee933debffdfc34a2818dddef43e9e8038f1bf"
+version = "1.7.0"
+source = "git+https://github.com/ferrum-edge/ferrum-alloy?tag=v1.7.0#82ecc460dc128ddba9d846c8504cbf4dbcc9b7bf"
 dependencies = [
  "axum",
  "bytes",
@@ -295,8 +295,8 @@ dependencies = [
 
 [[package]]
 name = "ferrum-alloy-edge"
-version = "1.6.0"
-source = "git+https://github.com/ferrum-edge/ferrum-alloy?tag=v1.6.0#e3ee933debffdfc34a2818dddef43e9e8038f1bf"
+version = "1.7.0"
+source = "git+https://github.com/ferrum-edge/ferrum-alloy?tag=v1.7.0#82ecc460dc128ddba9d846c8504cbf4dbcc9b7bf"
 dependencies = [
  "axum",
  "ferrum-alloy-telemetry",
@@ -314,8 +314,8 @@ dependencies = [
 
 [[package]]
 name = "ferrum-alloy-telemetry"
-version = "1.6.0"
-source = "git+https://github.com/ferrum-edge/ferrum-alloy?tag=v1.6.0#e3ee933debffdfc34a2818dddef43e9e8038f1bf"
+version = "1.7.0"
+source = "git+https://github.com/ferrum-edge/ferrum-alloy?tag=v1.7.0#82ecc460dc128ddba9d846c8504cbf4dbcc9b7bf"
 dependencies = [
  "axum",
  "bytes",

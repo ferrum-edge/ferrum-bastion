@@ -17,6 +17,26 @@ spec:
       interface: admin-api
       requires: {edgeVersion: exact, contracts: exact}
   versions:
+    - version: 1.7.0
+      tag: v1.7.0
+      commit: 0f57d2e9a2f927803e4ee0bcd5598982f55fa8f1
+      released: '2026-12-31'
+      contracts: contracts-edge-1.7.0
+      images:
+        - variant: default
+          repositories: [docker.io/ferrumedge/ferrum-foundry, ghcr.io/ferrum-edge/ferrum-foundry]
+          tag: v1.7.0
+          digest: sha256:331cf91b705cbb074ecb06a919648afa69eae714abc57286afa641e17461ba04
+          platforms: [linux/amd64, linux/arm64]
+          user: 65532:65532
+      signature:
+        type: buildkit-attestations
+      migrations:
+        stateful: false
+      declaredIn: [docs/compatibility.json]
+      requires:
+        edge: 1.7.0
+        edgeImageDigest: sha256:e64576587891c0a674c8c998f2ad932443ecb86c7e76eb40bafa4fdc15c2da69
     - version: 1.6.0
       tag: v1.6.0
       commit: d1d9a6510c91c2632b914c48e2778eee5e2da8c2

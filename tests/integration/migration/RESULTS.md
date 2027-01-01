@@ -4,6 +4,22 @@ Real run of [`run.sh`](run.sh) against [`integrations/migration/onboard.sh`](../
 Everything below is copied from `.work/run/results.txt` and the per-case outputs of that run. Nothing is
 estimated.
 
+## Suite 2027.01.0, 2027-01-01
+
+| | |
+|---|---|
+| Bastion | commit `3234346`, `BASTION_BIN` = its release build |
+| Host | macOS on Apple silicon; Docker 29.5.2, linux/arm64 |
+| ferrum-migrate | `ferrum-migration 1.7.0 (Ferrum Edge reference 4b510626b22c)` from PyPI, fixtures from the v1.7.0 checkout (commit `900a7b1cebe7e187d0dae33f0ada2cc815c3489d`) |
+| Edge image | `docker.io/ferrumedge/ferrum-edge@sha256:e64576587891c0a674c8c998f2ad932443ecb86c7e76eb40bafa4fdc15c2da69` (1.7.0) |
+| GitForgeOps image | `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:cefa22add2cf10b8cb77ca8245c3ec8de2f648872ab1dd4ebe2cd6f216a56584` (1.7.0) |
+| Anvil | 1.7.0, published macOS arm64 program |
+
+| Started (UTC) | Anvil | Result |
+|---|---|---|
+| 2027-01-01T01:47:20Z | `ANVIL_BIN` set: all cases A to Q | exit 1: 93 PASS, 3 FAIL, all in case N. Port 18190 was in use by another test stack on the machine, so its evaluation container did not start |
+| 2027-01-01T01:53:41Z | the same, with that stack gone | exit 0, 96 PASS, `failures: 0`, 98 s |
+
 ## Suite 2026.12.3, 2026-12-30
 
 | | |

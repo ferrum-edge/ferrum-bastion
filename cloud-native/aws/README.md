@@ -124,7 +124,7 @@ aws ssm start-session --target "$id" --document-name AWS-StartPortForwardingSess
   on it any more, so deploying the old version again is no way back. Before you deploy the new template, let nobody
   write through the admin API and back up the database with its own tools. Replace every gateway that shares the
   database in the same window. To go back, stop all of them, restore that backup, then deploy the old version. The
-  [upgrade guide](../../docs/guides/upgrading.md#to-the-products-150-releases) has more. From 1.5.0 to 1.6.0 there is
+  [upgrade guide](../../docs/guides/upgrading.md#to-the-products-150-releases) has more. From 1.5.0 to 1.7.0 there is
   no migration.
 - **Delete.** `aws cloudformation delete-stack --stack-name demo-dev-edge`. Secrets you created by
   hand are not part of the stack.

@@ -1,7 +1,7 @@
 # Ferrum Anvil acceptance integration
 
 Bastion runs the [Ferrum Anvil](https://github.com/ferrum-edge/ferrum-anvil) CLI (`anvil`, release
-`anvil-v1.6.0`, catalog `catalog/products/anvil.yaml`) after a deployment to check that a Ferrum Edge
+`anvil-v1.7.0`, catalog `catalog/products/anvil.yaml`) after a deployment to check that a Ferrum Edge
 gateway answers, and optionally to run a bounded load test. Anvil is a workstation and CI tool: it is
 never deployed as a server workload (see [INSTALL.md](INSTALL.md)).
 
@@ -12,7 +12,7 @@ never deployed as a server workload (see [INSTALL.md](INSTALL.md)).
 | `suites/edge-admin-health.openapi.yaml` | Optional suite: Edge `/live` and `/health` on the admin listener. |
 | `INSTALL.md` | Installing the CLI (checksums per OS), enterprise desktop distribution. |
 
-Tested for real against Ferrum Edge 1.6.0 with Anvil 1.6.0 on macOS arm64:
+Tested for real against Ferrum Edge 1.7.0 with Anvil 1.7.0 on macOS arm64:
 `tests/integration/anvil/run.sh`, results in `tests/integration/anvil/RESULTS.md`.
 
 ## Contract

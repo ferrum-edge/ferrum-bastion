@@ -9,13 +9,14 @@ ADR-0012).
 The examples below write `<from>` for the suite the stack runs now and `<to>` for the suite it moves
 to, both `YYYY.MM.N` ids.
 
-**Three upgrade paths are offered, one suite at a time:**
+**Four upgrade paths are offered, one suite at a time:**
 
 | Path | Offered by | Database migrations | Rehearsed on |
 |---|---|---|---|
 | 2026.12.0 to 2026.12.1 | Bastion 1.5.0 | none | Docker Compose, one-node kind |
 | 2026.12.1 to 2026.12.2 | Bastion 1.5.0 | **[Edge and Nexus](#to-the-products-150-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
 | 2026.12.2 to 2026.12.3 | Bastion 1.6.0 | **[Nexus](#to-the-products-160-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
+| 2026.12.3 to 2027.01.0 | Bastion 1.7.0 | [none](#to-the-products-170-releases) | Docker Compose, one-node kind, two systemd containers as VM targets |
 
 Bastion 1.4.0 itself offers none: there `lock` refuses the first move (BST-2004), and the later suites are unknown. No
 path was rehearsed on real VMs, managed Kubernetes or managed databases ([what has been
@@ -32,13 +33,14 @@ exercised](#what-has-been-exercised)).
 
   | Component | Schema change | After it |
   |---|---|---|
-  | Edge in `database` or `cp` mode | Applies pending migrations when the new version starts (`ferrum-edge@v1.6.0 docs/migrations.md`), also when `deploy` starts it: nothing asks for a backup first. | After a migration the old version refuses the database: going back is a restore. |
+  | Edge in `database` or `cp` mode | Applies pending migrations when the new version starts (`ferrum-edge@v1.7.0 docs/migrations.md`), also when `deploy` starts it: nothing asks for a backup first. | After a migration the old version refuses the database: going back is a restore. |
   | Edge in `file` or `dp` mode | No database. | Deploy the old version. |
-  | Nexus | Never migrates an existing database on start: while migrations are pending the server refuses to start. An operator runs the migrate command once, with every Nexus instance stopped (`ferrum-nexus@v1.6.0 docs/operations.md`, "Upgrading Nexus"). | After a migration the old version refuses the database: going back is a restore. |
+  | Nexus | Never migrates an existing database on start: while migrations are pending the server refuses to start. An operator runs the migrate command once, with every Nexus instance stopped (`ferrum-nexus@v1.7.0 docs/operations.md`, "Upgrading Nexus"). | After a migration the old version refuses the database: going back is a restore. |
   | Foundry | Stateless. | Deploy the old version. |
 
   A release without migrations leaves the database as it is, but a Nexus release supports only its own
-  Edge release. Go back to the old pair by restoring the paired backup in that case too.
+  Edge release. Go back to the old pair by restoring the paired backup in that case too, unless the
+  products' documents say that it works without, as they do [from 1.7.0 to 1.6.0](#to-the-products-170-releases).
 
 - **Plan a maintenance window** when the stack runs Nexus or Edge with a database. The portal is down
   from the backup until the new Nexus starts, and nobody may write through Edge's admin API (Foundry,
@@ -191,7 +193,7 @@ With the old versions still running:
 
 - **Edge** (`database` or `cp` mode). Export every namespace with `GET /backup` (header
   `X-Ferrum-Namespace`) and validate the export with the **new** binary and the production settings
-  (`ferrum-edge@v1.6.0 docs/upgrade_guide.md`; follow the guide of the release you move to):
+  (`ferrum-edge@v1.7.0 docs/upgrade_guide.md`; follow the guide of the release you move to):
 
   ```bash
   ferrum-edge validate
@@ -266,6 +268,39 @@ With the old versions still running:
   each Edge version between the two suites. Its checks need the old portal running.
 
 Resolve every finding before you stop anything.
+
+### To the products' 1.7.0 releases
+
+Suite 2027.01.0 has Edge and Nexus 1.7.0. This is a summary of what their documents say about the move from 1.6.0.
+
+- **Edge 1.7.0 fixes a vulnerability.** In 1.6.0 and older, one AI request can use up the memory of the gateway, on a
+  route with `ai_semantic_cache`, or with `ai_semantic_firewall` and request inspection
+  ([GHSA-7qw3-mh9h-85g8](https://github.com/ferrum-edge/ferrum-edge/security/advisories/GHSA-7qw3-mh9h-85g8)). If you
+  have such a route, upgrade soon, and lower its request body limit until then.
+- **Neither product has a database migration from 1.6.0.** The first `deploy` of section 5 goes through, and step 4
+  has nothing to do: the migrate command would only print `Schema ready`. Stop Nexus and take the paired backup all
+  the same (steps 1 and 2).
+- **Read** "Upgrading to 1.7.0" in `ferrum-edge@v1.7.0 docs/upgrade_guide.md`, and "Upgrading to Edge v1.7.0" in
+  `ferrum-nexus@v1.7.0 docs/operations.md`.
+- **Only the AI plugins of Edge change, and `ferrum-edge validate` cannot see it.** Go through the table "At a glance:
+  1.7.0" of its guide if you use `ai_response_guard`, `ai_semantic_firewall`, `ai_prompt_shield`, `ai_request_guard`,
+  `ai_semantic_cache` or `ai_tool_governor`. Rules now also match cited sources and the input and results of tools, so
+  they can refuse or redact what 1.6.0 let through. Try yours in a test environment. `ai_semantic_firewall` sends this
+  text to its embedding provider, also in `mode: dry_run`. `ai_tool_governor` refuses calls of a custom tool of the
+  OpenAI Responses API that has no key, unless `default_action` allows them. Bastion configures no AI plugin.
+- **Control planes and data planes** must both be `1.7.0+configsync.r12`. A 1.6.0 data plane keeps its last
+  configuration, and refuses new traffic once it has had no control plane for `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` (one
+  hour by default). Upgrade data planes on targets of their own, which only VM control planes have, before that
+  (section 5, step 3).
+- **Nexus marks an email as `failed`** when five attempts to send it ended without a recorded outcome, and does not send
+  it again by itself. Emails that 1.6.0 left in the queue after five attempts are marked too, each when its next attempt
+  is due and SMTP is configured. The Nexus guide has the query that finds them.
+- **No new settings, and the `FERRUM_*` defaults stay.**
+- **Going back to 1.6.0 works without a restore**, and keeps what was written since the upgrade: follow [Going
+  back](#going-back), but leave out step 2. The databases then stay as they are, so in step 3 keep the **current**
+  secrets, not those of the backup. Always put both products back. Remove the path
+  `$.candidates[*].groundingMetadata` first if you added it to an `ai_semantic_firewall`: Edge 1.6.0 refuses it. The
+  products do not support downgrades, so keep the backup, and restore it if 1.6.0 does not work as before.
 
 ### To the products' 1.6.0 releases
 
@@ -515,7 +550,7 @@ step 3. An environment can have several targets on the same databases: stop, and
    sudo sqlite3 -readonly "${data:?}/nexus.sqlite" 'SELECT id, state FROM schema_migrations ORDER BY id'
    ```
 
-   For another database, `ferrum-nexus@v1.6.0 docs/operations.md`, "Schema and upgrades", has the query.
+   For another database, `ferrum-nexus@v1.7.0 docs/operations.md`, "Schema and upgrades", has the query.
 
 5. **Deploy again and verify.** The second run starts Nexus on the migrated database:
 
@@ -598,7 +633,8 @@ have migrated its database. `ferrum-bastion history --env <environment>` shows t
 - **If neither the new Edge (with a database) nor the Nexus migrate command has run**, for example
   because `deploy` was refused: revert the stack-and-lock commit and deploy again.
 - **Otherwise restore the paired backup.** Everything written after it is lost, revocations and
-  rotated credentials included.
+  rotated credentials included. The one exception is [from 1.7.0 to 1.6.0](#to-the-products-170-releases), where
+  the restore can be left out.
 
 **Environments go back in promotion order.** Production with `promotesFrom: staging` accepts a lock only
 when the latest run that changed each staging target deployed and verified that lock (BST-5103). Once
@@ -706,7 +742,7 @@ If staging cannot go back, production cannot either. There is no flag that skips
 
 Restore Edge from its database backup, not from the `GET /backup` export: `POST /restore` needs a
 running Edge, and `deploy` would start Nexus against an Edge that is still empty. The export is for
-recovering a single namespace, or for an Edge that had no database backup (`ferrum-nexus@v1.6.0
+recovering a single namespace, or for an Edge that had no database backup (`ferrum-nexus@v1.7.0
 docs/operations.md`, "Restoring", gives that order; on a MongoDB without a replica set it needs
 `confirm_non_atomic=true`).
 
@@ -741,6 +777,14 @@ and two systemd containers with a control plane and a data plane as separate tar
 `deploy` failed at Nexus as described, the migrate command and the second `deploy` worked, and Nexus 1.5.0 refused the
 migrated database. All stacks were put back from their backups, also after upgrades that were cut off. The
 [record](../qualification/2026-12-30-suite-upgrade.md) has the results and the limits.
+
+**The move from 2026.12.3 to 2027.01.0 was rehearsed on 2026-12-31 and 2027-01-01**, on stacks that the published Bastion
+1.6.0 had deployed: Compose with Nexus on PostgreSQL and on SQLite, a one-node kind cluster, and two systemd containers
+with a control plane and a data plane as separate targets. No database migrated, so the first `deploy` went through. The
+stacks were put back without a restore, which kept the later changes, and from their backups, also after upgrades that
+were cut off. Compose with staging and production, and most of the cut-off upgrades, ran on the first day only, when the
+suite's entries for GitForgeOps, Migration and Anvil were still provisional; no deployed stack uses these three. The
+[record](../qualification/2027-01-01-suite-upgrade.md) has the results and the limits.
 
 **Not exercised:** real virtual machines (the two hosts were containers with systemd); managed Kubernetes, managed
 databases, and the cloud blueprints; control planes with data planes on Kubernetes or Compose; several hosts per

@@ -2,7 +2,7 @@
 # Static token auth is DEVELOPMENT ONLY (single replica, explicitly allowed).
 image:
   repository: docker.io/ferrumedge/ferrum-foundry
-  digest: sha256:956b4758726fec5ba00a5ea947b5ce7343683bfffe2f877b17cdbbb113522d24
+  digest: sha256:331cf91b705cbb074ecb06a919648afa69eae714abc57286afa641e17461ba04
 replicaCount: 1
 edge:
   adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443   # replace "ferrum" with your namespace
