@@ -187,7 +187,9 @@ installer per host: re-rendered user data no longer applies to it.
   Foundry or Nexus whose process runs another binary or image than the installed one, or started
   before its unit or an env file was written. `verify.yml` fails on such a service. ansible-core
   before 2.17.5 keeps the old time on a file it replaces, so there only another binary or image is
-  noticed. A reload (SIGHUP, binary method) that a run did not get to is not noticed.
+  noticed. Also not noticed: a file written within about a second of the start, or after the host's
+  clock was set back; a unit that differs in more than the image, if the service restarted by itself
+  before systemd loaded it; and a reload (SIGHUP, binary method) that a run did not get to.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`). `site.yml` (and so
   `ferrum-bastion deploy`) converges Edge control planes, then gateways and data planes, one host
   at a time: each host restarts and reports `/health` ready before the next starts, and the first
