@@ -15,9 +15,15 @@ All notable changes to this project are documented here. The format follows
 
 - **VM targets: a deployment that was cut off could leave the old version running.** If `deploy` ended after it had
   installed a new Edge, Foundry or Nexus, or new settings, and before it restarted the service, the next `deploy` found
-  nothing to change and reported success. `deploy` now restarts a service that still runs with what was installed
-  before. `verify` fails on such a service, also when somebody changed its unit or env file by hand and did not restart
-  it. Deploy again in that case.
+  nothing to change and reported success. The same happened when it ended after it had installed a new resources
+  document (`configFile`) and before Edge loaded it: Edge kept serving the previous routes, consumers and policies.
+  `deploy` now restarts or reloads a service that still runs with what was installed before. `verify` fails on such a
+  service, and also when somebody changed its unit, an env file or the document by hand. Deploy again in that case.
+  For this, `deploy` keeps one file per service on the host, `/etc/ferrum/.bastion-service-<edge|foundry|nexus>.json`,
+  which only root can read. It has a keyed digest of each file that the service was started with, and no secret value.
+  The first `deploy` writes it and restarts nothing for it. `destroy` removes it.
+  A `deploy` now fails if, while it restarts or reloads the service, one of these files changes or another `deploy` gets
+  ready to restart or reload the same service. Deploy again in that case.
 
 ### Added
 

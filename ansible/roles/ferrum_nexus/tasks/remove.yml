@@ -112,6 +112,8 @@
     - /etc/systemd/system/ferrum-nexus.service
     - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
     - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+    - "{{ ferrum_nexus_service_record }}"
+    - "{{ ferrum_nexus_service_record }}.tmp" # a run that was killed while it wrote the record
 
 - name: Reload systemd
   ansible.builtin.systemd_service:

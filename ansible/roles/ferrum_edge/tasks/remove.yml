@@ -18,6 +18,8 @@
     - /etc/systemd/system/ferrum-edge.service
     - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
     - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
+    - "{{ ferrum_edge_service_record }}"
+    - "{{ ferrum_edge_service_record }}.tmp" # a run that was killed while it wrote the record
     - "{{ ferrum_edge_resources_path }}"
     - "{{ ferrum_edge_binary_path }}"
     - "{{ ferrum_edge_download_dir }}"

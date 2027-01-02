@@ -18,19 +18,14 @@
     name: ferrum_host
     tasks_from: outdated_service.yml
   vars:
-    ferrum_host_outdated_unit: ferrum-nexus.service
-    ferrum_host_outdated_image: "{{ ferrum_nexus_image }}"
-    ferrum_host_outdated_files:
-      - /etc/systemd/system/ferrum-nexus.service
-      - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
-      - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+    ferrum_host_service: "{{ ferrum_nexus_service }}"
 
 - name: Require the running Nexus to be the installed one
   ansible.builtin.assert:
-    that: ferrum_host_outdated_reasons | length == 0
+    that: (ferrum_host_outdated_reasons + ferrum_host_outdated_reload_reasons) | length == 0
     fail_msg: >-
-      ferrum-nexus.service is outdated: {{ ferrum_host_outdated_reasons | join('; ') }}. Deploy again; that
-      restarts it.
+      ferrum-nexus.service is outdated: {{ (ferrum_host_outdated_reasons + ferrum_host_outdated_reload_reasons) | join('; ') }}.
+      Deploy again; that {{ 'restarts' if ferrum_host_outdated_reasons | length > 0 else 'reloads' }} it.
     quiet: true
 
 - name: Check the secret settings file permissions

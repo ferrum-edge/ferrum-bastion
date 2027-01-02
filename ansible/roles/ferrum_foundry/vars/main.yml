@@ -1,4 +1,15 @@
 ferrum_foundry_runtime_bin: "/usr/bin/{{ ferrum_foundry_container_runtime }}"
+# What the running service is compared with (ferrum_host's tasks/record_service_state.yml).
+ferrum_foundry_service_record: "{{ ferrum_foundry_config_dir }}/.bastion-service-foundry.json"
+ferrum_foundry_service:
+  unit: ferrum-foundry.service
+  record: "{{ ferrum_foundry_service_record }}"
+  image: "{{ ferrum_foundry_image }}"
+  start_files:
+    - /etc/systemd/system/ferrum-foundry.service
+    - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
+    - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+  reload_files: []
 ferrum_foundry_reserved_env:
   [PORT, FERRUM_BIND_ADDRESS, FERRUM_ADMIN_URL, FERRUM_AUTH_MODE, FERRUM_ALLOW_INSECURE_STATIC_AUTH, FERRUM_JWT_NAMESPACES, FERRUM_SHUTDOWN_TIMEOUT]
 ferrum_foundry_role_env:

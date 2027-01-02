@@ -119,6 +119,9 @@ Compose targets are for evaluation and single hosts.
 - Secret values are written to `<config dir>/<product>.secrets.env` (owner and group root,
   mode 0600, `no_log`); systemd reads it as root, and no service account can. Edge, Foundry and
   Nexus each run as an account of their own. Encrypt the disk and restrict who can log in.
+- `<config dir>/.bastion-service-<product>.json` (owner and group root, mode 0600) records which
+  files the running service was started with, as HMAC-SHA256 digests with a random key of their own.
+  It holds no secret value, but whoever can read it can test guesses of a weak secret.
 - Data-plane hosts hold none of the control plane's admin credentials: their admin JWT key is their
   own (`edgeDpAdminJwt`), and they get neither the viewer key nor the database URL. The admin API of
   the control plane does not need to be reachable from them.

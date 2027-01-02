@@ -165,14 +165,20 @@
          {'product': 'edge', 'path': '/usr/lib/systemd/system/ferrum-edge.service'},
          {'product': 'edge', 'path': '/lib/systemd/system/ferrum-edge.service'},
          {'product': 'edge', 'path': (ferrum_edge_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-edge.env'},
-         {'product': 'edge', 'path': (ferrum_edge_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-edge.secrets.env'}]
+         {'product': 'edge', 'path': (ferrum_edge_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-edge.secrets.env'},
+         {'product': 'edge', 'path': (ferrum_edge_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/.bastion-service-edge.json'},
+         {'product': 'edge', 'path': (ferrum_edge_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/.bastion-service-edge.json.tmp'}]
         if ((ferrum_host_remove_recorded_bindings.get('edge', {}) is mapping)
             and (ferrum_host_remove_recorded_bindings.get('edge', {}).get('status') == 'pending')) else [])
        + ([{'product': 'nexus', 'path': ferrum_host_nexus_unit_path},
            {'product': 'nexus', 'path': '/usr/lib/systemd/system/ferrum-nexus.service'},
            {'product': 'nexus', 'path': '/lib/systemd/system/ferrum-nexus.service'},
            {'product': 'nexus', 'path': (ferrum_nexus_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-nexus.env'},
-           {'product': 'nexus', 'path': (ferrum_nexus_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-nexus.secrets.env'}]
+           {'product': 'nexus', 'path': (ferrum_nexus_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-nexus.secrets.env'},
+           {'product': 'nexus',
+            'path': (ferrum_nexus_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/.bastion-service-nexus.json'},
+           {'product': 'nexus',
+            'path': (ferrum_nexus_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/.bastion-service-nexus.json.tmp'}]
           if ((ferrum_host_remove_recorded_bindings.get('nexus', {}) is mapping)
               and (ferrum_host_remove_recorded_bindings.get('nexus', {}).get('status') == 'pending')) else []) }}
   register: ferrum_host_remove_pending_artifacts

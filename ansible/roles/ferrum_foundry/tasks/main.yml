@@ -55,6 +55,8 @@
       - /etc/systemd/system/ferrum-foundry.service
       - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
       - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+      - "{{ ferrum_foundry_service_record }}"
+      - "{{ ferrum_foundry_service_record }}.tmp"
     ferrum_host_check_container_backed: true
     ferrum_host_check_runtime_bin: "{{ ferrum_foundry_runtime_bin }}"
     ferrum_host_check_container_name: "{{ ferrum_foundry_container_name }}"
@@ -111,6 +113,15 @@
       runtime: "{{ ferrum_foundry_runtime_bin }}"
       name: "{{ ferrum_foundry_container_name }}"
 
+# Before the first file that Foundry reads changes.
+- name: Record what the running Foundry was started with before anything changes
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_service_state.yml
+  vars:
+    ferrum_host_service: "{{ ferrum_foundry_service }}"
+    ferrum_host_state_mode: seed
+
 - name: Write non-secret settings
   ansible.builtin.template:
     src: ferrum-foundry.env.j2
@@ -140,6 +151,14 @@
     mode: "0644"
   notify: Restart ferrum-foundry
 
+- name: Note what is installed before Foundry restarts
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_service_state.yml
+  vars:
+    ferrum_host_service: "{{ ferrum_foundry_service }}"
+    ferrum_host_state_mode: prepare
+
 # An earlier run may have ended after it installed something and before the restart (ferrum_host's
 # tasks/outdated_service.yml): nothing changes now, so the tasks above do not notify.
 - name: Compare the running Foundry with what is installed
@@ -147,12 +166,7 @@
     name: ferrum_host
     tasks_from: outdated_service.yml
   vars:
-    ferrum_host_outdated_unit: ferrum-foundry.service
-    ferrum_host_outdated_image: "{{ ferrum_foundry_image }}"
-    ferrum_host_outdated_files:
-      - /etc/systemd/system/ferrum-foundry.service
-      - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
-      - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+    ferrum_host_service: "{{ ferrum_foundry_service }}"
 
 - name: Restart Foundry if it still runs with what was installed before
   ansible.builtin.debug:
@@ -180,3 +194,12 @@
   retries: "{{ ferrum_foundry_health_retries }}"
   delay: "{{ ferrum_foundry_health_delay }}"
   when: not ansible_check_mode
+
+# Last, so that a run that ends before this restarts Foundry once more rather than not at all.
+- name: Record what the running Foundry was started with
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_service_state.yml
+  vars:
+    ferrum_host_service: "{{ ferrum_foundry_service }}"
+    ferrum_host_state_mode: commit
