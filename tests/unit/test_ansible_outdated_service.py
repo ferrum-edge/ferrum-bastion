@@ -392,22 +392,42 @@ class WithARecord(RunningService):
                     for path in self.files:
                         self.assertLessEqual(read.count(str(path)), 1, path)
 
-    def test_a_file_that_goes_away_while_it_is_read(self) -> None:
-        # Its content must not be taken for an old file, which the process has read.
-        self.record.unlink(missing_ok=True)
-        self.write(self.resources, "second", age=-60)
-        real_open = open
+    def test_a_file_that_changes_while_it_is_read_ends_the_run(self) -> None:
+        # Its content and its time would be of two versions, or not of the installed one.
+        def replace() -> None:
+            other = self.resources.with_suffix(".new")
+            self.write(other, "other")
+            other.replace(self.resources)
 
-        def open_and_remove(path, *args, **kwargs):
-            file = real_open(path, *args, **kwargs)
-            if str(path) == str(self.resources):
-                self.resources.unlink()
-            return file
+        def overwrite_with_an_old_time() -> None:
+            self.write(self.resources, "other", age=-60)
 
-        with mock.patch("builtins.open", open_and_remove):
-            self.run_script("seed")
-        self.write(self.resources, "second")
-        self.assertEqual(len(self.reload_reasons()), 1)
+        real_fstat = os.fstat
+        for mode in ("seed", "check", "commit"):
+            for change in (self.resources.unlink, replace, overwrite_with_an_old_time):
+                with self.subTest(mode=mode, change=change.__name__):
+                    self.write(self.resources, "second")
+                    if mode == "commit":
+                        self.run_script("prepare")
+                        self.reload()
+                    else:
+                        self.record.unlink(missing_ok=True)
+                    before = self.record.read_bytes() if self.record.exists() else None
+
+                    inode = self.resources.stat().st_ino
+
+                    def fstat_and_change(descriptor):
+                        found = real_fstat(descriptor)
+                        if found.st_ino == inode and self.resources.exists():
+                            time.sleep(0.02)  # The clock of a file system can be this coarse.
+                            change()
+                        return found
+
+                    with mock.patch("os.fstat", fstat_and_change):
+                        with self.assertRaisesRegex(SystemExit, "was changed while it was read"):
+                            self.run_script(mode)
+                    after = self.record.read_bytes() if self.record.exists() else None
+                    self.assertEqual(after, before)
 
     def test_commit_refuses_the_note_of_another_run(self) -> None:
         self.write(self.env, "second")

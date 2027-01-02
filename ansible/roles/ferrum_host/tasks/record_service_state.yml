@@ -153,15 +153,19 @@
 
         @functools.lru_cache(maxsize=None)  # functools.cache needs Python 3.9 on the host
         def version(path):
-            """Its digest and time. Read once, from one open file: another run can replace or remove it meanwhile."""
-            with contextlib.suppress(FileNotFoundError):
-                if os.path.isfile(path):
-                    mac = hmac.new(key, os.fsencode(path) + b"\0", hashlib.sha256)
-                    with open(path, "rb") as fh:
-                        for block in iter(lambda: fh.read(1 << 20), b""):
-                            mac.update(block)
-                        return mac.hexdigest(), os.fstat(fh.fileno()).st_mtime_ns
-            return "missing", 0
+            """Its digest and time. Read once. Ends the run if another one changes the file meanwhile."""
+            if not os.path.isfile(path):
+                return "missing", 0
+            mac = hmac.new(key, os.fsencode(path) + b"\0", hashlib.sha256)
+            with contextlib.suppress(FileNotFoundError), open(path, "rb") as fh:
+                opened = os.fstat(fh.fileno())
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    mac.update(block)
+                now = os.stat(path)
+                # The time of the last change of the inode cannot be set back.
+                if all(getattr(now, name) == getattr(opened, name) for name in ("st_dev", "st_ino", "st_ctime_ns")):
+                    return mac.hexdigest(), opened.st_mtime_ns
+            sys.exit(f"{path} was changed while it was read. Try again.")
 
 
         def digest(path):
