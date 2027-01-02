@@ -1,4 +1,8 @@
-# Ansible bundle integration test
+# Ansible bundle integration tests
+
+Two tests. `run.sh` converges the Edge binary method into a systemd container and covers most of this
+page. [`containers.sh`](#the-container-services-containerssh) converges Foundry, Nexus and the Edge
+container method on a GitHub-hosted runner, in CI only.
 
 ```bash
 tests/integration/ansible/run.sh                # static checks + real converge (Docker, network)
@@ -148,9 +152,52 @@ Edge, a prefix-sibling Edge directory, a recorded Edge directory beside it and a
 file name pass. Real bind mounts
 were checked on a VM (they need root), the fixture mount table stands in for them here.
 
+## The container services: `containers.sh`
+
+`make test-ansible-containers`, CI job `ansible-containers`. The target is the machine the test runs on, a
+GitHub-hosted Ubuntu 24.04 runner with its own systemd and Docker, reached with `ansible_connection: local`.
+**It installs Edge, Foundry and Nexus there.** So it refuses to run, before it changes anything, unless
+`GITHUB_ACTIONS` is `true` and `RUNNER_ENVIRONMENT` is `github-hosted`. Do not set these on a machine you
+want to keep.
+
+Edge runs in database mode, with PostgreSQL in a container beside it, because Nexus writes to Edge's admin
+API. Edge and Foundry come from the images the current suite pins. Nexus is built from the pinned commit
+(`scripts/build-nexus-image.sh --push`) into a registry container on loopback, and the role pulls it from
+there. All secrets are random and made for the run. The playbooks run unchanged, with two settings for the
+runner: it keeps its own Docker (`ferrum_container_runtime_install: false`) and time synchronization
+(`ferrum_host_time_sync: false`).
+
+1. First `site.yml`: the three services are enabled and healthy on the pinned images, and Nexus reaches
+   Edge. `verify.yml` and a second `site.yml`: `changed=0`.
+2. For each product, **earlier settings**: the inventory gets another value of one setting, and a `site.yml`
+   ends between the installation and the restart (systemd refuses the restart). The new value is in the env
+   file, and the same process and container go on with the old one. `verify.yml` must fail on this product and
+   name the env file. The next `site.yml` must restart it for the same reason, with no installed file written
+   and the other two services left alone, and `verify.yml` must pass again.
+3. For each product, **an earlier image**: `site.yml` moves the three services to another image (the pinned
+   one with a label added, so the program is the same). Then the inventory names the pinned image again, and
+   `site.yml` ends before the restart as in step 2. `verify.yml` must fail and name the image. Then the
+   container ends, and systemd, which still has the earlier unit loaded, starts the earlier image again, so
+   that the process is newer than every installed file. `verify.yml` must fail again, and `site.yml` must
+   repair it as in step 2.
+4. `site.yml`: `changed=0`.
+5. `remove.yml` with `bastion_remove_data=true`: units, processes, containers, settings, data directories and
+   the ownership record are gone.
+
+Results: `.work/containers/evidence/` has `RESULTS.md` and the redacted logs, in CI the artifact
+`ansible-containers-evidence`. A secret value in Ansible's output fails the run.
+
+Not proven by this test: an installation of Docker by `ferrum_container_runtime`, Podman, an upgrade between
+releases, Edge's file mode with the container method, and a target reached over SSH.
+
+First CI run: [2027-01-01](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/53193436430), with suite
+2027.01.0. Before it, the test passed on 2027-01-01 in a stand-in for the runner: a privileged Ubuntu 24.04 container
+with systemd and its own Docker, once 28.0.4 (the version on the runner image) and once 29.10.2 (linux/arm64,
+ansible-core 2.22.1).
+
 ## What is proven, and what is not
 
-Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:
+This section is about `run.sh`. Proven by it (latest results in `.work/evidence/RESULTS.md`; last recorded run:
 2027-01-02T00:45:35Z with Edge 1.7.0, PASS, 68 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
 ansible-lint 26.11.1):
 
@@ -174,10 +221,11 @@ Not proven by this test (lint, argument specs and syntax-check only, unless stat
 and Nexus also ran by hand in the
 [suite-upgrade rehearsal](../../../docs/qualification/2027-01-01-suite-upgrade.md)):
 
-- A converge with the `ferrum_edge` container method, `ferrum_foundry` or `ferrum_nexus`, and an
-  installation by `ferrum_container_runtime` (Docker-in-Docker inside the systemd container was not
-  attempted). There, `site.yml` with Foundry or Nexus ran only up to a refusal (for example of a missing
-  secret), and `ferrum_container_runtime` only with a stand-in Podman and installation turned off.
+- A converge with the `ferrum_edge` container method, `ferrum_foundry` or `ferrum_nexus`
+  ([`containers.sh`](#the-container-services-containerssh) does that), and an installation by
+  `ferrum_container_runtime`, which neither test covers. In the systemd container, `site.yml` with Foundry or
+  Nexus ran only up to a refusal (for example of a missing secret), and `ferrum_container_runtime` only with a
+  stand-in Podman and installation turned off.
 - Edge database, cp and dp modes; `ferrum_edge_secret_refs` (native references); x86_64; Debian,
   RHEL; real SSH targets; multi-host serial upgrades; the AWS/Azure/GCP dynamic inventory examples.
 - A real cloud-init boot: cloud-init itself is not run in the privileged container because its

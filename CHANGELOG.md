@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The licensing documents say that Ferrum Alloy and Ferrum Anvil are Apache-2.0 on `main` and in every release
+  after 1.7.0. Bastion's own license, the releases that the suites pin and existing locks do not change.
+
 ### Fixed
 
 - **VM targets: a deployment that was cut off could leave the old version running.** If `deploy` ended after it had
@@ -19,6 +24,13 @@ All notable changes to this project are documented here. The format follows
   The first `deploy` writes it and restarts nothing for it. `destroy` removes it.
   A `deploy` now fails if, while it restarts or reloads the service, one of these files changes or another `deploy` gets
   ready to restart or reload the same service. Deploy again in that case.
+
+### Added
+
+- CI now deploys Foundry, Nexus and the Edge container method to a host with the Ansible roles (job `ansible-containers`,
+  `make test-ansible-containers`). It also leaves each service on earlier settings and on an earlier image, and checks that
+  `verify.yml` refuses it and `site.yml` restarts it. Until now CI ran the Edge binary method only. The test installs the
+  products on the machine it runs on, so it refuses to run outside a GitHub-hosted runner.
 
 ## [1.7.0] - 2027-01-01
 

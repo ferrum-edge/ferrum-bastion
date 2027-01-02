@@ -38,5 +38,6 @@ spec:
     - {id: ansible-core, minimum: "2.17", license: GPL-3.0-or-later, note: "invoked as an external program; not linked or redistributed"}
     - {id: tofu, minimum: "1.8", license: MPL-2.0, note: "preferred IaC engine (open source)"}
     - {id: terraform, minimum: "1.6", license: BUSL-1.1, note: "supported when the customer already licenses/uses it; Bastion never bundles it"}
+    # Anvil releases after 1.7.0 are Apache-2.0 (see catalog/products/anvil.yaml).
     - {id: anvil, minimum: "1.0.0", license: PolyForm-Noncommercial-1.0.0}
     - {id: ferrum-migrate, minimum: "1.0.1", license: PolyForm-Noncommercial-1.0.0}
