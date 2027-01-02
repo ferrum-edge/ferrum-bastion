@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -402,9 +403,21 @@ class WithARecord(RunningService):
         def overwrite_with_an_old_time() -> None:
             self.write(self.resources, "other", age=-60)
 
+        def overwrite_with_the_same_size() -> None:
+            self.resources.write_text(self.resources.read_text()[::-1])
+
+        def append_and_keep_the_time() -> None:
+            old = self.resources.stat().st_mtime_ns
+            self.resources.write_text(self.resources.read_text() + "other")
+            os.utime(self.resources, ns=(old, old))
+
+        # These two are only visible in the time and the size if an earlier change, such as one of the
+        # permissions, was within the same tick of the file system's clock.
+        same_tick = (overwrite_with_the_same_size, append_and_keep_the_time)
+        names = ("st_dev", "st_ino", "st_ctime_ns", "st_mtime_ns", "st_size")
         real_fstat = os.fstat
         for mode in ("seed", "check", "commit"):
-            for change in (self.resources.unlink, replace, overwrite_with_an_old_time):
+            for change in (self.resources.unlink, replace, overwrite_with_an_old_time, *same_tick):
                 with self.subTest(mode=mode, change=change.__name__):
                     self.write(self.resources, "second")
                     if mode == "commit":
@@ -421,6 +434,9 @@ class WithARecord(RunningService):
                         if found.st_ino == inode and self.resources.exists():
                             time.sleep(0.02)  # The clock of a file system can be this coarse.
                             change()
+                            if change in same_tick:
+                                found = types.SimpleNamespace(**{name: getattr(found, name) for name in names})
+                                found.st_ctime_ns = self.resources.stat().st_ctime_ns
                         return found
 
                     with mock.patch("os.fstat", fstat_and_change):

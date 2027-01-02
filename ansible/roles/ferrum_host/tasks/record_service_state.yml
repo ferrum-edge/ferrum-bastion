@@ -162,8 +162,10 @@
                 for block in iter(lambda: fh.read(1 << 20), b""):
                     mac.update(block)
                 now = os.stat(path)
-                # The time of the last change of the inode cannot be set back.
-                if all(getattr(now, name) == getattr(opened, name) for name in ("st_dev", "st_ino", "st_ctime_ns")):
+                # The time of the last change of the inode (st_ctime_ns) cannot be set back, but two changes
+                # within one tick of the file system's clock have the same.
+                same = ("st_dev", "st_ino", "st_ctime_ns", "st_mtime_ns", "st_size")
+                if all(getattr(now, name) == getattr(opened, name) for name in same):
                     return mac.hexdigest(), opened.st_mtime_ns
             sys.exit(f"{path} was changed while it was read. Try again.")
 
