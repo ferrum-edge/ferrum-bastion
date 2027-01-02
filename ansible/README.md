@@ -332,8 +332,10 @@ binary method in file mode on Ubuntu 24.04 is converge-tested. The cp and dp mod
 gRPC), Foundry and Nexus on Docker, and three upgrades between versions ran by hand through the CLI, over SSH on two systemd
 containers ([to 1.5.0](../docs/qualification/2026-12-29-suite-upgrade.md), [to
 1.6.0](../docs/qualification/2026-12-30-suite-upgrade.md), [to
-1.7.0](../docs/qualification/2027-01-01-suite-upgrade.md)), not in CI. Edge's container method, database mode, RHEL and
-the dynamic inventory examples are lint- and syntax-checked only.
+1.7.0](../docs/qualification/2027-01-01-suite-upgrade.md)), not in CI. A second test converges Edge's container method
+in database mode, Foundry and Nexus on a GitHub-hosted runner (CI job `ansible-containers`, first run
+[2027-01-01](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/53193436430)). RHEL and the dynamic
+inventory examples are lint- and syntax-checked only.
 
 On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or permissive), the Edge
 container method mounts the validation candidate, `ferrum_edge_resources_path` and
