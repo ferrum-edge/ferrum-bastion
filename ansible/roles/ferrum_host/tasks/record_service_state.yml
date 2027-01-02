@@ -151,24 +151,25 @@
         reads.update({p: (same_process if p != service.get("document") else same_load, started) for p in start_files})
 
 
-        @functools.cache
+        @functools.lru_cache(maxsize=None)  # functools.cache needs Python 3.9 on the host
+        def version(path):
+            """Its digest and time. Read once, from one open file: another run can replace or remove it meanwhile."""
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.isfile(path):
+                    mac = hmac.new(key, os.fsencode(path) + b"\0", hashlib.sha256)
+                    with open(path, "rb") as fh:
+                        for block in iter(lambda: fh.read(1 << 20), b""):
+                            mac.update(block)
+                        return mac.hexdigest(), os.fstat(fh.fileno()).st_mtime_ns
+            return "missing", 0
+
+
         def digest(path):
-            """Read once: another run can replace the file between two reads. Take its time afterwards."""
-            if not os.path.isfile(path):
-                return "missing"
-            mac = hmac.new(key, os.fsencode(path) + b"\0", hashlib.sha256)
-            with open(path, "rb") as fh:
-                for block in iter(lambda: fh.read(1 << 20), b""):
-                    mac.update(block)
-            return mac.hexdigest()
-
-
-        def written(path):
-            return os.stat(path).st_mtime_ns if os.path.isfile(path) else 0
+            return version(path)[0]
 
 
         def written_after(path):
-            return written(path) > reads[path][1] * 1e9
+            return version(path)[1] > reads[path][1] * 1e9
 
 
         def is_changed_unit(path):
@@ -245,7 +246,7 @@
                 others = {p for p, was in prepared["files"].items() if was not in (files.get(p), digest(p))}
                 changes["prepared"] = {**load, "run": os.urandom(16).hex(),
                                        "files": {p: digest(p) for p in current_files},
-                                       "times": {p: written(p) for p in current_files},
+                                       "times": {p: version(p)[1] for p in current_files},
                                        "others": sorted(others.union(prepared["others"]))}
                 print(changes["prepared"]["run"])
             write_record(**changes)
@@ -256,7 +257,7 @@
             installed = {p: digest(p) for p in current_files}
             # By time too: it can be changed back already, after the process has read the other version.
             changed = [p for p in current_files
-                       if (prepared["files"].get(p), prepared["times"].get(p)) != (installed[p], written(p))]
+                       if (prepared["files"].get(p), prepared["times"].get(p)) != version(p)]
             if changed:
                 sys.exit(f"Changed while this run restarted or reloaded {unit}: {', '.join(changed)}. Deploy again.")
             # A file that the process has not read since 'prepare' must be the one it had read before.

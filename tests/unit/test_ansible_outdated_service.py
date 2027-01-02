@@ -392,6 +392,23 @@ class WithARecord(RunningService):
                     for path in self.files:
                         self.assertLessEqual(read.count(str(path)), 1, path)
 
+    def test_a_file_that_goes_away_while_it_is_read(self) -> None:
+        # Its content must not be taken for an old file, which the process has read.
+        self.record.unlink(missing_ok=True)
+        self.write(self.resources, "second", age=-60)
+        real_open = open
+
+        def open_and_remove(path, *args, **kwargs):
+            file = real_open(path, *args, **kwargs)
+            if str(path) == str(self.resources):
+                self.resources.unlink()
+            return file
+
+        with mock.patch("builtins.open", open_and_remove):
+            self.run_script("seed")
+        self.write(self.resources, "second")
+        self.assertEqual(len(self.reload_reasons()), 1)
+
     def test_commit_refuses_the_note_of_another_run(self) -> None:
         self.write(self.env, "second")
         self.run_script("prepare")

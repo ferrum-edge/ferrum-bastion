@@ -151,7 +151,7 @@ were checked on a VM (they need root), the fixture mount table stands in for the
 ## What is proven, and what is not
 
 Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:
-2027-01-01T23:29:17Z with Edge 1.7.0, PASS, 68 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
+2027-01-02T00:45:35Z with Edge 1.7.0, PASS, 68 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
 ansible-lint 26.11.1):
 
 - `ferrum_host` and `ferrum_edge` (binary method, file mode) on Ubuntu 24.04 arm64: converge,
